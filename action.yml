@@ -1,0 +1,62 @@
+name: "DoraFolio EBA DORA RoI Validator"
+description: "Validate EBA DORA Register of Information (ITS 2024/2956) xBRL-CSV archives offline in CI with zero telemetry."
+author: "Zybric"
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Path to an EBA DORA RoI xBRL-CSV .zip archive or extracted report package directory inside the workspace."
+    required: false
+    default: "."
+  fail-on-error:
+    description: "Fail the workflow if any blocking EBA DORA RoI validation error is detected."
+    required: false
+    default: "true"
+  fail-on-warning:
+    description: "Fail the workflow if any validation warning is detected."
+    required: false
+    default: "false"
+  write-summary:
+    description: "Write a Markdown validation table and remediation report to $GITHUB_STEP_SUMMARY."
+    required: false
+    default: "true"
+  report-file:
+    description: "Optional workspace-relative output path to write a full JSON validation report."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Optional workspace-relative output path to write a SARIF 2.1.0 report for GitHub Code Scanning."
+    required: false
+    default: ""
+  check-gleif:
+    description: "Optional opt-in live GLEIF API (api.gleif.org) reconciliation for extracted LEIs. Defaults to false (0 outbound network calls)."
+    required: false
+    default: "false"
+
+outputs:
+  verdict:
+    description: "Overall NCA submission readiness verdict (READY FOR NCA, WARNINGS ONLY, or WILL BE REJECTED)."
+  blocking-count:
+    description: "Total number of blocking EBA DORA RoI validation errors detected."
+  warning-count:
+    description: "Total number of validation warnings detected."
+  passed-checks-count:
+    description: "Number of deterministic EBA DORA RoI validation rule groups that passed."
+  templates-declared-count:
+    description: "Number of valid ITS (EU) 2024/2956 templates declared in reports/FilingIndicators.csv (0 to 15)."
+  templates-present-count:
+    description: "Number of ITS (EU) 2024/2956 CSV tables present in reports/ (0 to 15)."
+  lei-count:
+    description: "Number of unique valid ISO 17442 LEIs verified locally with Mod-97-10 check digits."
+  report-path:
+    description: "Workspace-relative path to the generated JSON report, or empty if report-file was not set."
+  sarif-path:
+    description: "Workspace-relative path to the generated SARIF 2.1.0 report, or empty if sarif-file was not set."
+  summary-json:
+    description: "Compact JSON summary containing verdict, counts, rule breakdown, and output paths."
+
+runs:
+  using: "node20"
+  main: "dist/index.mjs"

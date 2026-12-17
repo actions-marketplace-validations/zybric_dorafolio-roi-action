@@ -1,0 +1,17 @@
+{
+  "name": "dorafolio-roi-action",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency Node 20 GitHub Action to deterministically validate EBA DORA Register of Information (ITS (EU) 2024/2956 / DPM 4.0) xBRL-CSV packages offline in CI.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:check": "node scripts/build.mjs --check",
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "node --check src/*.mjs dist/index.mjs scripts/build.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,193 @@
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+const LENIENT_UTF8_DECODER = new TextDecoder("utf-8", {
+  fatal: false,
+  ignoreBOM: true,
+});
+
+export const readString = (value, fallback = "") =>
+  typeof value === "string" ? value.trim() : fallback;
+
+export const parseBooleanInput = (raw, defaultValue) => {
+  const normalized = readString(raw).toLowerCase();
+
+  if (normalized.length === 0) {
+    return defaultValue;
+  }
+
+  if (normalized === "true" || normalized === "1" || normalized === "yes") {
+    return true;
+  }
+
+  if (normalized === "false" || normalized === "0" || normalized === "no") {
+    return false;
+  }
+
+  throw new Error(
+    `Invalid boolean value "${raw}". Expected "true" or "false".`
+  );
+};
+
+export const escapeMarkdownCell = (value) =>
+  String(value ?? "")
+    .replaceAll(/\r?\n/gu, " ")
+    .replaceAll(/[\u0000-\u001F\u007F]/gu, "")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", "\\|")
+    .replaceAll("`", "\\`")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("[", "\\[")
+    .replaceAll("]", "\\]")
+    .trim();
+
+export const escapeMarkdownInline = (value) =>
+  escapeMarkdownCell(value).replaceAll("*", "\\*").replaceAll("_", "\\_");
+
+export const escapeGitHubCommandValue = (value) =>
+  String(value ?? "")
+    .replaceAll("%", "%25")
+    .replaceAll("\r", "%0D")
+    .replaceAll("\n", "%0A");
+
+export const escapeGitHubCommandProperty = (value) =>
+  escapeGitHubCommandValue(value).replaceAll(":", "%3A").replaceAll(",", "%2C");
+
+export const decodeUtf8WithDiagnostics = (bytes) => {
+  const u8 =
+    bytes instanceof Uint8Array
+      ? bytes
+      : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  const hasUtf8Bom =
+    u8.byteLength >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf;
+  const payload = hasUtf8Bom ? u8.subarray(3) : u8;
+
+  let invalidUtf8 = false;
+  let text = "";
+
+  try {
+    text = STRICT_UTF8_DECODER.decode(payload);
+  } catch {
+    invalidUtf8 = true;
+    text = LENIENT_UTF8_DECODER.decode(payload);
+  }
+
+  const hasReplacementChar = text.includes("\uFFFD");
+
+  return {
+    hasReplacementChar,
+    hasUtf8Bom,
+    invalidUtf8,
+    text,
+  };
+};
+
+export const detectCsvDelimiter = (firstLine) => {
+  let commaCount = 0;
+  let semicolonCount = 0;
+  let inQuotes = false;
+
+  for (const ch of firstLine) {
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === ",") {
+        commaCount += 1;
+      } else if (ch === ";") {
+        semicolonCount += 1;
+      }
+    }
+  }
+
+  return semicolonCount > commaCount ? ";" : ",";
+};
+
+export const parseCsvText = (rawText) => {
+  const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+
+  if (cleaned.trim().length === 0) {
+    return { delimiter: ",", rows: [] };
+  }
+
+  const firstNewline = cleaned.indexOf("\n");
+  const firstLine =
+    firstNewline === -1 ? cleaned : cleaned.slice(0, firstNewline);
+  const delimiter = detectCsvDelimiter(firstLine);
+  const rows = [];
+  let currentRow = [];
+  let currentField = "";
+  let inQuotes = false;
+
+  for (let index = 0; index < cleaned.length; index += 1) {
+    const ch = cleaned[index] ?? "";
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (cleaned[index + 1] === '"') {
+          currentField += '"';
+          index += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        currentField += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      currentRow.push(currentField.trim());
+      currentField = "";
+    } else if (ch === "\n") {
+      currentRow.push(currentField.trim());
+
+      if (currentRow.some((cell) => cell.length > 0)) {
+        rows.push(currentRow);
+      }
+
+      currentRow = [];
+      currentField = "";
+    } else if (ch !== "\r") {
+      currentField += ch;
+    }
+  }
+
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField.trim());
+
+    if (currentRow.some((cell) => cell.length > 0)) {
+      rows.push(currentRow);
+    }
+  }
+
+  return { delimiter, rows };
+};
+
+export const isStrictIsoDate = (raw) => {
+  const match = String(raw ?? "")
+    .trim()
+    .match(/^(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})$/u);
+
+  if (!match?.groups) {
+    return false;
+  }
+
+  const year = Number(match.groups.year);
+  const month = Number(match.groups.month);
+  const day = Number(match.groups.day);
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+};
