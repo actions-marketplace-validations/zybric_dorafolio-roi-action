@@ -18,6 +18,8 @@ const CDE_VALID_B0501_PERSON_TYPE_MEMBERS = new Set(["x212", "x213"]);
 
 const CDE_VALID_EBA_BT_MEMBERS = new Set(["x28", "x29"]);
 
+const CDE_VALID_EBA_BT_TRI_STATE_MEMBERS = new Set(["x21", "x28", "x29"]);
+
 const CDE_VALID_EBA_QCO_MEMBERS = new Set([
   "qx2000",
   "qx2001",
@@ -399,6 +401,22 @@ const cdeMakeBooleanSpec = (
     template,
   });
 
+const cdeMakeTriStateBooleanSpec = (
+  template,
+  column,
+  allowCompactLegacyBoolean = false
+) =>
+  cdeMakeFixedSetSpec({
+    allowCompactLegacyBoolean,
+    column,
+    domainSummary:
+      "boolean classification (eba_BT:x28 = Yes / eba_BT:x29 = No / eba_BT:x21 = Assessment not performed)",
+    example: "eba_BT:x28",
+    members: CDE_VALID_EBA_BT_TRI_STATE_MEMBERS,
+    prefix: "eba_BT",
+    template,
+  });
+
 const CDE_B0601_CRITICALITY_SPEC = {
   allowedPrefixes: ["eba_BT", "eba_ZZ"],
   column: "c0050",
@@ -618,7 +636,7 @@ const CDE_B0701_OFFICIAL_SPECS = [
     example: "eba_ZZ:x793",
     template: "B_07.01",
   }),
-  cdeMakeBooleanSpec("B_07.01", "c0110", false),
+  cdeMakeTriStateBooleanSpec("B_07.01", "c0110", false),
 ];
 
 const cdeFormatExpectedPrefixes = (prefixes) =>

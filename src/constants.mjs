@@ -1,5 +1,5 @@
 export const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-export const ACTION_VERSION = "1.1.0";
+export const ACTION_VERSION = "1.2.0";
 
 export const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 export const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -180,7 +180,7 @@ export const PRIMARY_KEY_COLUMNS = Object.freeze({
   "B_05.02": ["c0010", "c0020", "c0050"],
   "B_06.01": ["c0010"],
   "B_07.01": ["c0010", "c0020"],
-  "B_99.01": ["c0010"],
+  "B_99.01": [],
 });
 
 export const ISO_COUNTRY_CODES = new Set([

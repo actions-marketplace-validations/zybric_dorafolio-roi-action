@@ -2,9 +2,9 @@
 
 [![EU DORA ITS 2024/2956](https://img.shields.io/badge/EU%20DORA-ITS%202024%2F2956-2563EB?style=flat-square)](https://dorafolio.zybric.com/validator) [![EBA DPM 4.0 xBRL-CSV](https://img.shields.io/badge/EBA%20DPM-4.0%20xBRL--CSV-0F172A?style=flat-square)](https://dorafolio.zybric.com/validator) [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE) [![Node 20 Zero Dependencies](https://img.shields.io/badge/Runtime-Node%2020%20Zero--Deps-0D9488?style=flat-square)](action.yml)
 
-Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.1.0`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
+Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.2.0`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
 
-- **42 deterministic EBA / ESA / NCA rule codes** — covers EBA DPM 4.0 taxonomy descriptors, EBA Filing Rules v5.10 container & attachment rules, OIM xBRL-CSV closed-domain enumerations (`enumie:InvalidFactValue`), `eba_met:qAMI` link-table facts, CSSF 2027 strict checks, BaFin MVP Type 705 cross-table LEI drift, and Central Bank of Ireland (CBI) naming & placeholder checks.
+- **52 deterministic EBA / ESA / NCA rule codes** — covers EBA DPM 4.0 taxonomy descriptors, EBA Filing Rules v5.10 container & attachment rules, OIM xBRL-CSV closed-domain enumerations (`enumie:InvalidFactValue`), `eba_met:qAMI` link-table facts, `B_99.01` closed-table limits, `B_07.01` substitutability/exit rules (`v8825_m`, `v8884_m`–`v88889_m`), CSSF 2027 strict checks, BaFin MVP Type 705 cross-table LEI drift, and Central Bank of Ireland (CBI) naming & placeholder checks.
 - **Zero runtime dependencies** — runs directly on Node 20+ built-ins (`dist/index.mjs`), with no `node_modules` supply-chain surface.
 - **Zero telemetry & zero network calls by default** — your ICT contracts, vendor lists, fees, and entity structures never leave your GitHub Actions runner. Optional live GLEIF LEI status lookup (`check-gleif`) defaults to `false`.
 - **Actionable CI output** — emits file/line GitHub Actions annotations, writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, sets structured outputs, and optionally exports **JSON** or **SARIF 2.1.0** for GitHub Code Scanning.
@@ -41,7 +41,7 @@ jobs:
           write-summary: "true"
 ```
 
-> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.1.0`), or pin to a specific tag (`@v1.1.0`) or commit SHA for strict reproducibility.
+> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.2.0`), or pin to a specific tag (`@v1.2.0`) or commit SHA for strict reproducibility.
 
 ### Example: Validate an Extracted Directory & Export SARIF 2.1.0 + JSON
 
@@ -83,7 +83,7 @@ steps:
 
 ---
 
-## Supported EBA DORA RoI Validation Rules (42 Rule Codes)
+## Supported EBA DORA RoI Validation Rules (52 Rule Codes)
 
 ### Container, Package Structure, Naming & Attachments
 
@@ -121,25 +121,35 @@ steps:
 | **`Error 503`** | ESA / CSSF Restricted Hierarchy Codes | Blocking validation of exact EBA 4.0 closed lists on `B_01.02.c0050` (`eba_RP:x21`, `x53`, `x551`, `x56`, `x210`) and `B_04.01.c0030` (`eba_ZZ:x838`, `x839`), plus warning checks on `eba_CT:x...` entity/person types, `eba_GA:<ISO2>`/`qx2007` geography keys (including mandatory `B_02.02.c0130`/`c0150`/`c0160`), and `eba_qCO:qx2000..qx2005` provider identifier schemes. |
 | **`enumie:InvalidFactValue`** | OIM Closed-Domain Enumerations | Enforces exact case-sensitive EBA DPM 4.0 namespace prefixes and valid closed-domain members (rejecting wrong prefixes, wrong casing, leading/trailing whitespace, and bare unprefixed values) across closed-domain columns in `B_01.01`, `B_01.02`, `B_01.03`, `B_02.01`, `B_02.02`, `B_03.02`, `B_04.01`, `B_05.01`, `B_05.02`, `B_06.01`, and `B_07.01`. |
 
-### Keys, Referential Integrity & Cross-Table Consistency
+### Keys, Closed Table, Referential Integrity & Cross-Table Consistency
 
 | Rule Code | Scope | What Is Validated Deterministically |
 | --- | --- | --- |
-| **`Error 805`** | Empty Primary Keys | Rejects open-table rows with blank/missing required primary key columns across all 15 templates. |
-| **`R805`** | Duplicate Primary Keys | Detects duplicate primary and composite keys across all 15 ITS (EU) 2024/2956 templates. |
+| **`Error 805`** | Empty Primary Keys | Rejects open-table rows with blank/missing required primary key columns across the 14 open ITS (EU) 2024/2956 templates. |
+| **`R805`** | Duplicate Primary Keys | Detects duplicate primary and composite keys across the 14 open ITS (EU) 2024/2956 templates. |
+| **`B_99.01-CLOSED-TABLE`** | `B_99.01` Closed Table Max 1 Row | Enforces EBA 4.0 Errata 5 closed-table semantics on `B_99.01` (no key variables; 19 fact columns `c0010`–`c0190`), blocking `rows.length > 1` even when `c0010` values are distinct. |
 | **`R807`** | Cross-Table Foreign Keys | Verifies referential integrity across contracts (`B_02.01`), entities (`B_01.01`/`B_01.02`), branches (`B_01.03` via `B_04.01.c0040` when `c0030=eba_ZZ:x838`), ICT providers (`B_05.01`), functions (`B_06.01`), and child tables (`B_01.03`, `B_02.02`, `B_02.03`, `B_03.01`–`B_03.03`, `B_04.01`, `B_05.02`, `B_07.01`). |
 | **`BAF-705-LEI-DRIFT`** | BaFin MVP Type 705 LEI Drift | Detects cross-table entity LEI mismatches between `B_01.01`/`B_01.03`/`B_02.02`/`B_03.01`/`B_03.03`/`B_04.01`/`B_06.01` and `B_01.01`/`B_01.02`, and provider LEI mismatches between `B_02.02`/`B_03.02`/`B_05.02`/`B_07.01` and `B_05.01`. |
 | **`DQ-PLACEHOLDER`** | CBI / EBA Data Quality Placeholders | Rejects placeholder entries (`DUMMY`, `9999999DUMMY99999999`, `Not applicable`, `N/A`, `TBD`, `None`, `TEST`) in `B_01.01`, `B_01.02`, `B_05.01`, and `B_05.02`. |
 
-### Entity, Contract, Function & ICT Supply Chain Rules (EBA & CSSF 2027)
+### Entity, Contract, Function, Substitutability & ICT Supply Chain Rules (EBA & CSSF 2027)
 
 | Rule Code | Scope | What Is Validated Deterministically |
 | --- | --- | --- |
-| **`B_01.02-ASSETS`** | Mandatory Total Assets (CSSF 2027) | Requires a plain non-negative numeric Total Assets value in `B_01.02.c0110` for every financial entity in scope. |
-| **`B_02.01-C0030`** | Overarching Contract Reference | Requires every subsequent/associated contract (`eba_CO:x3`) in `B_02.01` to reference a distinct existing overarching contract (`eba_CO:x2`) in `c0030` (rejecting blank, self-referencing, orphan, or non-overarching targets). |
+| **`v8872_m`** | `B_01.01` Reporting Entity Legal Name | Enforces EBA 4.0 Errata 5 `v8872_m`: `B_01.01.c0020` (reporting entity legal name) is mandatory whenever any of `c0030`, `c0040`, `c0050`, or `c0060` is populated. |
+| **`v8803_m`** | `B_01.02` Total Assets Currency | Enforces EBA 4.0 `v8803_m`: ISO 4217 currency (`B_01.02.c0100`) is mandatory whenever Total Assets (`B_01.02.c0110`) is reported. |
+| **`B_01.02-ASSETS`** | Mandatory Total Assets (`v8804_m` / CSSF 2027) | Requires a plain non-negative numeric Total Assets value in `B_01.02.c0110` for every non-exempt financial entity in scope (`v8804_m`). |
+| **`B_02.01-C0030`** | Overarching Contract Reference (`v8805_m`) | Requires every subsequent/associated contract (`eba_CO:x3`) in `B_02.01` to reference a distinct existing overarching contract (`eba_CO:x2`) in `c0030` (`v8805_m`), rejecting blank, self-referencing, orphan, or non-overarching targets. |
+| **`B_02.02-C0150`** | Conditional Data Storage Location | Verifies that whenever `B_02.02.c0140` indicates data storage (`eba_BT:x28` / `Yes` / `true`), `B_02.02.c0150` (storage country) is populated. |
+| **`B_02.02-C0160`** | Conditional Data Management Location | Verifies that whenever `B_02.02.c0140` indicates data storage (`eba_BT:x28` / `Yes` / `true`), `B_02.02.c0160` (data management/processing country) is populated. |
 | **`v8855_m`** | Ultimate Parent Master Row | Verifies every Ultimate Parent Undertaking referenced in `B_05.01.c0110` has its own standalone master row in `B_05.01.c0010`. |
-| **`v8872_m`** | Conditional Data Storage Locations | Verifies that whenever `B_02.02.c0140` indicates data storage (`eba_BT:x28` / `Yes` / `true`), both `c0150` (storage location) and `c0160` (data management/processing location) are populated. |
 | **`B_06.01-FUNCTIONS`** | Multi-Entity Function Coverage (CSSF 2027) | In multi-entity registers, verifies every financial entity appearing in `B_02.02` has at least one function row defined in `B_06.01`. |
+| **`v8825_m`** | `B_07.01` Non-Substitutability Reason | Enforces EBA 4.0 `v8825_m`: when `B_07.01.c0050` is `eba_ZZ:x959` (not substitutable) or `eba_ZZ:x960` (highly complex substitutability), `B_07.01.c0060` (reason) MUST be populated. |
+| **`v8884_m`** | `B_07.01` Substitutability Assessment | Enforces EBA 4.0 `v8884_m`: `B_07.01.c0050` (substitutability assessment) is mandatory on every populated `B_07.01` row. |
+| **`v8885_m`** | `B_07.01` Date of Last Audit | Enforces EBA 4.0 `v8885_m`: `B_07.01.c0070` (date of last audit) is mandatory on every populated `B_07.01` row. |
+| **`v8886_m`** | `B_07.01` Existence of Exit Plan | Enforces EBA 4.0 `v8886_m`: `B_07.01.c0080` (existence of exit plan) is mandatory on every populated `B_07.01` row. |
+| **`v8888_m`** | `B_07.01` Discontinuation Impact | Enforces EBA 4.0 `v8888_m`: `B_07.01.c0100` (impact of discontinuing ICT services) is mandatory on every populated `B_07.01` row. |
+| **`v88889_m`** | `B_07.01` Alternative Providers Identified | Enforces EBA 4.0 Errata 5 `v88889_m`: `B_07.01.c0110` (identification of alternative ICT providers) is mandatory on every populated `B_07.01` row. |
 | **`B_05.02-RANK`** | Supply Chain Ranks | Verifies ICT service supply chain ranks (`B_05.02.c0050`) per `(contract, ICT service)` chain start strictly at `1` and increment consecutively (`1, 2, 3, ...`) with zero gaps. |
 | **`B_05.02-CYCLE`** | Supply Chain Acyclicity (DAG) | Detects directed circular subcontracting dependencies within each `(contract, ICT service)` supply chain in `B_05.02`. |
 | **`B_05.02-DUP-EDGE`** | Duplicate Supply Chain Edges | Detects duplicate `(contract, ICT service, provider, recipient)` subcontracting edges in `B_05.02` with conflicting ranks or normalized identifier/rank duplicates (such as `01` vs `1`). |

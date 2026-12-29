@@ -10,7 +10,7 @@ import { inflateRawSync } from "node:zlib";
 // --- constants.mjs ---
 
 const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-const ACTION_VERSION = "1.1.0";
+const ACTION_VERSION = "1.2.0";
 
 const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -191,7 +191,7 @@ const PRIMARY_KEY_COLUMNS = Object.freeze({
   "B_05.02": ["c0010", "c0020", "c0050"],
   "B_06.01": ["c0010"],
   "B_07.01": ["c0010", "c0020"],
-  "B_99.01": ["c0010"],
+  "B_99.01": [],
 });
 
 const ISO_COUNTRY_CODES = new Set([
@@ -4160,6 +4160,8 @@ const CDE_VALID_B0501_PERSON_TYPE_MEMBERS = new Set(["x212", "x213"]);
 
 const CDE_VALID_EBA_BT_MEMBERS = new Set(["x28", "x29"]);
 
+const CDE_VALID_EBA_BT_TRI_STATE_MEMBERS = new Set(["x21", "x28", "x29"]);
+
 const CDE_VALID_EBA_QCO_MEMBERS = new Set([
   "qx2000",
   "qx2001",
@@ -4541,6 +4543,22 @@ const cdeMakeBooleanSpec = (
     template,
   });
 
+const cdeMakeTriStateBooleanSpec = (
+  template,
+  column,
+  allowCompactLegacyBoolean = false
+) =>
+  cdeMakeFixedSetSpec({
+    allowCompactLegacyBoolean,
+    column,
+    domainSummary:
+      "boolean classification (eba_BT:x28 = Yes / eba_BT:x29 = No / eba_BT:x21 = Assessment not performed)",
+    example: "eba_BT:x28",
+    members: CDE_VALID_EBA_BT_TRI_STATE_MEMBERS,
+    prefix: "eba_BT",
+    template,
+  });
+
 const CDE_B0601_CRITICALITY_SPEC = {
   allowedPrefixes: ["eba_BT", "eba_ZZ"],
   column: "c0050",
@@ -4760,7 +4778,7 @@ const CDE_B0701_OFFICIAL_SPECS = [
     example: "eba_ZZ:x793",
     template: "B_07.01",
   }),
-  cdeMakeBooleanSpec("B_07.01", "c0110", false),
+  cdeMakeTriStateBooleanSpec("B_07.01", "c0110", false),
 ];
 
 const cdeFormatExpectedPrefixes = (prefixes) =>
@@ -7807,6 +7825,13 @@ const validateEsaError503HierarchyCodes = (pkg, acc) => {
 };
 
 const resolveCompositeKeyColumns = (code, table, rowValues, providerKeys) => {
+  if (code === "B_99.01") {
+    return {
+      requiredColumns: [],
+      uniqueColumns: [],
+    };
+  }
+
   if (code === "B_04.01") {
     return {
       requiredColumns: PRIMARY_KEY_COLUMNS["B_04.01"],
@@ -7862,6 +7887,27 @@ const validatePrimaryKeys = (pkg, acc) => {
     const table = pkg.tables[code];
 
     if (!table || table.rows.length === 0) {
+      continue;
+    }
+
+    if (code === "B_99.01") {
+      if (table.rows.length > 1) {
+        for (const extraRow of table.rows.slice(1)) {
+          primaryKeyErrors += 1;
+          pushDiag(acc, {
+            column: "c0010..c0190",
+            filePath: table.filePath,
+            guidance:
+              "B_99.01 is the sole closed table in EBA DPM 4.0 Errata 5 (no KeyVariables; 19 fact columns c0010–c0190) and allows at most 1 data row. Consolidate or remove extra rows in reports/b_99.01.csv so it has 0 rows (header-only) or exactly 1 data row.",
+            message: `Closed table B_99.01 allows at most 1 data row per EBA 4.0 Errata 5 (found ${table.rows.length} rows; extra data row ${extraRow.rowNumber} will be rejected even when c0010 values are distinct).`,
+            rowNumber: extraRow.rowNumber,
+            ruleCode: "B_99.01-CLOSED-TABLE",
+            severity: "blocking",
+            template: "B_99.01",
+          });
+        }
+      }
+
       continue;
     }
 
@@ -8287,7 +8333,41 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     }
   }
 
-  // v8872_m: B_02.02.c0140 data storage = Yes requires populated c0150 (storage location) and c0160 (processing location)
+  // v8872_m: B_01.01.c0020 reporting entity name mandatory when any of c0030/c0040/c0050/c0060 is populated
+  const b0101 = pkg.tables["B_01.01"];
+
+  if (b0101 && b0101.rows.length > 0) {
+    for (const row of b0101.rows) {
+      const entityName = readCell(row.values, ["c0020"]);
+
+      if (entityName.length > 0) {
+        continue;
+      }
+
+      const hasOtherDescriptiveCell = ["c0030", "c0040", "c0050", "c0060"].some(
+        (col) => readCell(row.values, [col]).length > 0
+      );
+
+      if (!hasOtherDescriptiveCell) {
+        continue;
+      }
+
+      hasConditionalError = true;
+      pushDiag(acc, {
+        column: "c0020",
+        filePath: b0101.filePath,
+        guidance:
+          "Populate B_01.01.c0020 with the official legal name of the reporting financial entity whenever any of c0030, c0040, c0050, or c0060 is reported (EBA 4.0 Errata 5 rule v8872_m).",
+        message: `Rule v8872_m: B_01.01 c0020 (name of the reporting entity) is mandatory when any of c0030, c0040, c0050, or c0060 is populated (row ${row.rowNumber}).`,
+        rowNumber: row.rowNumber,
+        ruleCode: "v8872_m",
+        severity: "blocking",
+        template: "B_01.01",
+      });
+    }
+  }
+
+  // B_02.02.c0140 data storage = Yes requires populated c0150 (storage location) and c0160 (processing location)
   const b0202 = pkg.tables["B_02.02"];
 
   if (b0202 && b0202.rows.length > 0) {
@@ -8316,7 +8396,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
             'Populate B_02.02.c0150 (location of storage of data at rest) with an EBA country code (e.g. "eba_GA:DE") whenever data storage is enabled in c0140.',
           message: `Missing required location of storage of data at rest (c0150) for contract "${contractRef}" where data storage (c0140="${storageFlag}") is Yes.`,
           rowNumber: row.rowNumber,
-          ruleCode: "v8872_m",
+          ruleCode: "B_02.02-C0150",
           severity: "blocking",
           template: "B_02.02",
         });
@@ -8331,7 +8411,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
             'Populate B_02.02.c0160 (location of management / processing of data) with an EBA country code (e.g. "eba_GA:DE") whenever data storage is enabled in c0140.',
           message: `Missing required data management/processing location (c0160) for contract "${contractRef}" where data storage (c0140="${storageFlag}") is Yes.`,
           rowNumber: row.rowNumber,
-          ruleCode: "v8872_m",
+          ruleCode: "B_02.02-C0160",
           severity: "blocking",
           template: "B_02.02",
         });
@@ -8339,12 +8419,29 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     }
   }
 
-  // B_01.02 mandatory Total Assets (c0110) check (CSSF 2027)
+  // B_01.02 mandatory currency (v8803_m) and Total Assets c0110 (v8804_m / B_01.02-ASSETS)
   const b0102 = pkg.tables["B_01.02"];
 
   if (b0102 && b0102.rows.length > 0) {
     for (const row of b0102.rows) {
+      const rawCurrency = readCell(row.values, ["c0100"]);
       const totalAssets = readCell(row.values, ["c0110"]);
+
+      if (totalAssets.length > 0 && rawCurrency.length === 0) {
+        hasConditionalError = true;
+        pushDiag(acc, {
+          column: "c0100",
+          filePath: b0102.filePath,
+          guidance:
+            "Populate B_01.02.c0100 with a valid EBA ISO 4217 currency code (e.g. eba_CU:EUR) whenever Total Assets (c0110) is reported (EBA 4.0 rule v8803_m).",
+          message: `Rule v8803_m: Missing mandatory currency (c0100) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" where Total Assets (c0110="${totalAssets}") is reported in B_01.02.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8803_m",
+          severity: "blocking",
+          template: "B_01.02",
+        });
+      }
+
       const isPlainNumber = PLAIN_NUMBER_PATTERN.test(totalAssets);
       const numeric = isPlainNumber ? Number(totalAssets) : Number.NaN;
 
@@ -8359,11 +8456,11 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           column: "c0110",
           filePath: b0102.filePath,
           guidance:
-            "Populate a plain non-negative numeric Total Assets value in B_01.02.c0110 (e.g. 1387000000000 or 0) for every financial entity in scope (CSSF 2027 mandatory check).",
+            "Populate a plain non-negative numeric Total Assets value in B_01.02.c0110 (e.g. 1387000000000 or 0) for every non-exempt financial entity in scope (EBA v8804_m / CSSF 2027 mandatory check).",
           message:
             totalAssets.length === 0
-              ? `Blank mandatory Total Assets (c0110) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" in B_01.02.`
-              : `Invalid non-numeric or negative Total Assets value "${totalAssets}" in B_01.02.c0110.`,
+              ? `Blank mandatory Total Assets (c0110) for entity "${readCell(row.values, ["c0010"]) || `row ${row.rowNumber}`}" in B_01.02 (EBA v8804_m).`
+              : `Invalid non-numeric or negative Total Assets value "${totalAssets}" in B_01.02.c0110 (EBA v8804_m).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_01.02-ASSETS",
           severity: "blocking",
@@ -8373,7 +8470,97 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
     }
   }
 
-  // B_02.01 overarching contractual arrangement reference (c0030) for subsequent/associated contracts
+  // B_07.01 substitutability reason (v8825_m) & mandatory fields (v8884_m, v8885_m, v8886_m, v8888_m, v88889_m)
+  const b0701 = pkg.tables["B_07.01"];
+
+  if (b0701 && b0701.rows.length > 0) {
+    const nonSubstitutableCodes = new Set(["eba_ZZ:x959", "eba_ZZ:x960"]);
+    const mandatorySpecs = [
+      {
+        column: "c0050",
+        guidance:
+          "Populate B_07.01.c0050 (substitutability assessment) with an exact EBA 4.0 code: eba_ZZ:x959 (Not substitutable), eba_ZZ:x960 (Highly complex), eba_ZZ:x961 (Medium), or eba_ZZ:x962 (Easy) (EBA rule v8884_m).",
+        label: "substitutability assessment",
+        ruleCode: "v8884_m",
+      },
+      {
+        column: "c0070",
+        guidance:
+          "Populate B_07.01.c0070 (date of last audit on the ICT TPP) in ISO 8601 YYYY-MM-DD format, or enter sentinel date 9999-12-31 if no audit has been performed yet (EBA rule v8885_m).",
+        label: "date of last audit",
+        ruleCode: "v8885_m",
+      },
+      {
+        column: "c0080",
+        guidance:
+          "Populate B_07.01.c0080 (existence of an exit plan) with eba_BT:x28 (Yes) or eba_BT:x29 (No) (EBA rule v8886_m).",
+        label: "existence of an exit plan",
+        ruleCode: "v8886_m",
+      },
+      {
+        column: "c0100",
+        guidance:
+          "Populate B_07.01.c0100 (impact of discontinuing ICT services) with eba_ZZ:x791 (Low), eba_ZZ:x792 (Medium), eba_ZZ:x793 (High), or eba_ZZ:x799 (Assessment not performed) (EBA rule v8888_m).",
+        label: "impact of discontinuing ICT services",
+        ruleCode: "v8888_m",
+      },
+      {
+        column: "c0110",
+        guidance:
+          "Populate B_07.01.c0110 (identification of alternative ICT third-party providers) with eba_BT:x28 (Yes), eba_BT:x29 (No), or eba_BT:x21 (Assessment not performed) (EBA 4.0 Errata 5 rule v88889_m).",
+        label: "identification of alternative ICT providers",
+        ruleCode: "v88889_m",
+      },
+    ];
+
+    for (const row of b0701.rows) {
+      const hasAnyValue = Object.values(row.values).some(
+        (val) => String(val).trim().length > 0
+      );
+
+      if (!hasAnyValue) {
+        continue;
+      }
+
+      const c0050 = readCell(row.values, ["c0050"]);
+      const c0060 = readCell(row.values, ["c0060"]);
+
+      if (nonSubstitutableCodes.has(c0050) && c0060.length === 0) {
+        hasConditionalError = true;
+        pushDiag(acc, {
+          column: "c0060",
+          filePath: b0701.filePath,
+          guidance:
+            "Populate B_07.01.c0060 with an exact EBA 4.0 closed-list code: eba_ZZ:x963 (Lack of alternatives), eba_ZZ:x964 (Difficulties in migrating/reintegrating), or eba_ZZ:x965 (Both) — never free text (EBA rule v8825_m).",
+          message: `Rule v8825_m: B_07.01 c0060 (reason for non-substitutability) is mandatory when c0050 is "${c0050}" on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8825_m",
+          severity: "blocking",
+          template: "B_07.01",
+        });
+      }
+
+      for (const spec of mandatorySpecs) {
+        const value = readCell(row.values, [spec.column]);
+
+        if (value.length === 0) {
+          hasConditionalError = true;
+          pushDiag(acc, {
+            column: spec.column,
+            filePath: b0701.filePath,
+            guidance: spec.guidance,
+            message: `Rule ${spec.ruleCode}: Mandatory B_07.01 ${spec.column} (${spec.label}) is blank on row ${row.rowNumber}.`,
+            rowNumber: row.rowNumber,
+            ruleCode: spec.ruleCode,
+            severity: "blocking",
+            template: "B_07.01",
+          });
+        }
+      }
+    }
+  }
+
+  // B_02.01 overarching contractual arrangement reference (c0030) for subsequent/associated contracts (EBA v8805_m)
   const b0201 = pkg.tables["B_02.01"];
 
   if (b0201 && b0201.rows.length > 0) {
@@ -8415,8 +8602,8 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           column: "c0030",
           filePath: b0201.filePath,
           guidance:
-            "Populate B_02.01.c0030 with the overarching contractual arrangement reference number (c0010 where c0020 = eba_CO:x2) for every subsequent or associated arrangement (eba_CO:x3).",
-          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" (${contractType}) is missing its mandatory overarching contract reference (c0030).`,
+            "Populate B_02.01.c0030 with the overarching contractual arrangement reference number (c0010 where c0020 = eba_CO:x2) for every subsequent or associated arrangement (eba_CO:x3) (EBA v8805_m).",
+          message: `Subsequent/associated contract "${contractRef || `row ${row.rowNumber}`}" (${contractType}) is missing its mandatory overarching contract reference (c0030) (EBA v8805_m).`,
           rowNumber: row.rowNumber,
           ruleCode: "B_02.01-C0030",
           severity: "blocking",
