@@ -106,14 +106,14 @@ export const detectCsvDelimiter = (firstLine) => {
   return semicolonCount > commaCount ? ";" : ",";
 };
 
-export const parseCsvText = (rawText) => {
+export const parseCsvText = (rawText, { trimCells = true } = {}) => {
   const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
 
   if (cleaned.trim().length === 0) {
-    return { delimiter: ",", rows: [] };
+    return { delimiter: ",", rows: [], unclosedQuote: false };
   }
 
-  const firstNewline = cleaned.indexOf("\n");
+  const firstNewline = cleaned.search(/[\r\n]/u);
   const firstLine =
     firstNewline === -1 ? cleaned : cleaned.slice(0, firstNewline);
   const delimiter = detectCsvDelimiter(firstLine);
@@ -121,6 +121,11 @@ export const parseCsvText = (rawText) => {
   let currentRow = [];
   let currentField = "";
   let inQuotes = false;
+
+  const pushCell = () => {
+    currentRow.push(trimCells ? currentField.trim() : currentField);
+    currentField = "";
+  };
 
   for (let index = 0; index < cleaned.length; index += 1) {
     const ch = cleaned[index] ?? "";
@@ -139,31 +144,41 @@ export const parseCsvText = (rawText) => {
     } else if (ch === '"') {
       inQuotes = true;
     } else if (ch === delimiter) {
-      currentRow.push(currentField.trim());
-      currentField = "";
-    } else if (ch === "\n") {
-      currentRow.push(currentField.trim());
+      pushCell();
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && cleaned[index + 1] === "\n") {
+        index += 1;
+      }
 
-      if (currentRow.some((cell) => cell.length > 0)) {
+      pushCell();
+
+      if (currentRow.some((cell) => cell.trim().length > 0)) {
         rows.push(currentRow);
       }
 
       currentRow = [];
-      currentField = "";
-    } else if (ch !== "\r") {
+    } else {
       currentField += ch;
     }
   }
 
   if (currentField.length > 0 || currentRow.length > 0) {
-    currentRow.push(currentField.trim());
+    pushCell();
 
-    if (currentRow.some((cell) => cell.length > 0)) {
+    if (currentRow.some((cell) => cell.trim().length > 0)) {
       rows.push(currentRow);
     }
   }
 
-  return { delimiter, rows };
+  return { delimiter, rows, unclosedQuote: inQuotes };
+};
+
+export const extractRawCsvFirstLine = (text, hasUtf8Bom = false) => {
+  const textWithBom =
+    hasUtf8Bom && !text.startsWith("\uFEFF") ? `\uFEFF${text}` : text;
+  const breakIndex = textWithBom.search(/[\r\n]/u);
+
+  return breakIndex === -1 ? textWithBom : textWithBom.slice(0, breakIndex);
 };
 
 export const isStrictIsoDate = (raw) => {
@@ -179,7 +194,14 @@ export const isStrictIsoDate = (raw) => {
   const month = Number(match.groups.month);
   const day = Number(match.groups.day);
 
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
+  if (
+    year < 1900 ||
+    year > 9999 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
     return false;
   }
 
@@ -190,4 +212,14 @@ export const isStrictIsoDate = (raw) => {
     date.getUTCMonth() === month - 1 &&
     date.getUTCDate() === day
   );
+};
+
+export const isValidReportingPeriodDate = (raw) => {
+  if (!isStrictIsoDate(raw)) {
+    return false;
+  }
+
+  const year = Number(String(raw).trim().slice(0, 4));
+
+  return year >= 1970 && year <= 2999;
 };

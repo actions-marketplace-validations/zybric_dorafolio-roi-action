@@ -1,10 +1,11 @@
 # DoraFolio EBA DORA RoI Validator
 
-[![EU DORA ITS 2024/2956](https://img.shields.io/badge/EU%20DORA-ITS%202024%2F2956-2563EB?style=flat-square)](https://dorafolio.zybric.com/tools/dora-roi-validator) [![EBA DPM 4.0 xBRL-CSV](https://img.shields.io/badge/EBA%20DPM-4.0%20xBRL--CSV-0F172A?style=flat-square)](https://dorafolio.zybric.com/tools/dora-roi-validator) [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE) [![Node 20 Zero Dependencies](https://img.shields.io/badge/Runtime-Node%2020%20Zero--Deps-0D9488?style=flat-square)](action.yml)
+[![EU DORA ITS 2024/2956](https://img.shields.io/badge/EU%20DORA-ITS%202024%2F2956-2563EB?style=flat-square)](https://dorafolio.zybric.com/validator) [![EBA DPM 4.0 xBRL-CSV](https://img.shields.io/badge/EBA%20DPM-4.0%20xBRL--CSV-0F172A?style=flat-square)](https://dorafolio.zybric.com/validator) [![License: MIT](https://img.shields.io/badge/License-MIT-16A34A?style=flat-square)](LICENSE) [![Node 20 Zero Dependencies](https://img.shields.io/badge/Runtime-Node%2020%20Zero--Deps-0D9488?style=flat-square)](action.yml)
 
-Free, MIT-licensed, zero-runtime-dependency GitHub Action that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
+Free, MIT-licensed, zero-runtime-dependency GitHub Action (`v1.1.0`, published on the floating `@v1` tag) that deterministically validates **EU DORA Register of Information (Commission Implementing Regulation (EU) 2024/2956 / EBA DPM 4.0 xBRL-CSV)** `.zip` archives and extracted report packages directly inside your GitHub Actions runner — **100% offline with zero telemetry by default**.
 
-- **Zero runtime dependencies** — runs directly on Node 20 built-ins (`dist/index.mjs`), with no `node_modules` supply-chain surface.
+- **42 deterministic EBA / ESA / NCA rule codes** — covers EBA DPM 4.0 taxonomy descriptors, EBA Filing Rules v5.10 container & attachment rules, OIM xBRL-CSV closed-domain enumerations (`enumie:InvalidFactValue`), `eba_met:qAMI` link-table facts, CSSF 2027 strict checks, BaFin MVP Type 705 cross-table LEI drift, and Central Bank of Ireland (CBI) naming & placeholder checks.
+- **Zero runtime dependencies** — runs directly on Node 20+ built-ins (`dist/index.mjs`), with no `node_modules` supply-chain surface.
 - **Zero telemetry & zero network calls by default** — your ICT contracts, vendor lists, fees, and entity structures never leave your GitHub Actions runner. Optional live GLEIF LEI status lookup (`check-gleif`) defaults to `false`.
 - **Actionable CI output** — emits file/line GitHub Actions annotations, writes a Markdown summary table to `$GITHUB_STEP_SUMMARY`, sets structured outputs, and optionally exports **JSON** or **SARIF 2.1.0** for GitHub Code Scanning.
 
@@ -39,6 +40,8 @@ jobs:
           fail-on-error: "true"
           write-summary: "true"
 ```
+
+> Pin to `zybric/dorafolio-roi-action@v1` to receive non-breaking updates (currently `v1.1.0`), or pin to a specific tag (`@v1.1.0`) or commit SHA for strict reproducibility.
 
 ### Example: Validate an Extracted Directory & Export SARIF 2.1.0 + JSON
 
@@ -80,25 +83,79 @@ steps:
 
 ---
 
-## Supported EBA DORA RoI Validation Rules (Level 1 & Level 2)
+## Supported EBA DORA RoI Validation Rules (42 Rule Codes)
+
+### Container, Package Structure, Naming & Attachments
 
 | Rule Code | Scope | What Is Validated Deterministically |
 | --- | --- | --- |
-| **`Error 103`** | Package Structure | Validates `META-INF/reportPackage.json` (`report-package`), `reports/report.json` (`xbrl-csv`), single top-level ZIP folder matching archive stem, POSIX forward slashes (`/`), and rejects stray OS artifacts (`.DS_Store`, `__MACOSX/`, `Thumbs.db`). |
-| **`Error 808`** | Filing Indicators | Enforces that **all 15** ITS (EU) 2024/2956 templates (`B_01.01` through `B_99.01`) are declared in `reports/FilingIndicators.csv` with exact uppercase `templateID` and exact lowercase `reported=true`. Rejects `reported=false`, `TRUE`, `1`, or `0` — empty tables must be submitted as header-only UTF-8 (no BOM) CSV files. |
+| **`Error 103`** | Package Structure, Taxonomy URI & NCA ZIP Naming | Validates `META-INF/reportPackage.json` (`report-package`), `reports/report.json` (`xbrl-csv` + single canonical EBA 4.0 `documentInfo.extends` URI `http://www.eba.europa.eu/eu/fr/xbrl/crr/fws/dora/4.0/mod/dora.json`, rejecting HTTPS, legacy 3.5, unapplied 4.2, and non-existent 4.3/4.4 URIs), EBA (`{LEI}.{IND\|CON}_{CC}_DORA010100_DORA_{YYYY-MM-DD}_{YYYYMMDDHHMMSSsss}.zip`) and Ireland CBI (`CCCCCC_YYYYMMDD_DORAREG.zip`) ZIP filenames, exact case-sensitive inner root folder matching the archive stem, POSIX forward slashes (`/`), zero OS artifacts (`.DS_Store`, `__MACOSX/`, `Thumbs.db`), duplicate/non-canonical paths, and hardened ZIP container safety (rejecting ZIP64, encryption, EOCD/deflate polyglots, CRC32 mismatches, and path traversal). |
+| **`EBA-V510-ATTACHMENTS`** | EBA Filing Rules v5.10 Attachments | Permits only `META-INF/`, `reports/`, and exact lowercase `attachments/` at package root; enforces flat files directly inside `attachments/` (no nested subdirectories or dotfiles); restricts extensions to `.pdf`, `.xlsx`, `.csv`, and unencrypted flat `.zip` (rejecting zip-in-zip nesting, encryption, and hostile archives). |
+| **`Error 720`** | CSV Filenames, Table Presence & Stray Files | Enforces exact lowercase table filenames (`reports/b_01.01.csv`–`reports/b_99.01.csv`), exact casing for `parameters.csv`, `FilingIndicators.csv`, `FootNotes.csv`, `reportPackage.json`, and `report.json`; rejects unexpected/stray non-taxonomy files in ZIP archives or `reports/`; flags missing declared table files. |
+| **`Error 809`** | UTF-8 Encoding, Delimiters & CSV Integrity | Rejects UTF-8 BOM (`0xEF 0xBB 0xBF`), invalid UTF-8 byte sequences, Unicode replacement characters (`U+FFFD`), semicolon (`;`) delimiters, unclosed double quotes, and ragged CSV rows across package files. |
+| **`Error 801`** | EBA DPM 4.0 Table Headers | Enforces exact lowercase EBA DPM 4.0 column codes on line 1 of all 15 templates (including `B_03.01.c0030`, non-sequential `B_03.03.c0031`, and 19-column `B_99.01`), rejecting missing, duplicate, whitespace-padded, uppercase, unknown, or trailing empty headers. |
+| **`EBA-QAMI-FACT`** | Link-Table `eba_met:qAMI` Boolean Facts | Requires populated rows in `B_02.03` (`c0030`), `B_03.01` (`c0030`), and `B_03.03` (`c0031`) to declare the mandatory EBA 4.0 `eba_met:qAMI` column with exact lowercase `"true"` so Arelle, CSSF, and EU NCAs read non-zero XBRL facts. |
+
+### Filing Indicators & Report Parameters
+
+| Rule Code | Scope | What Is Validated Deterministically |
+| --- | --- | --- |
+| **`Error 702`** | Filing Indicators Columns | Enforces the exact 2-column header `"templateID,reported"` and exact 2 comma-separated columns on every row in `reports/FilingIndicators.csv`. |
 | **`Error 703`** | Duplicate Filing Indicators | Detects exact and case-insensitive duplicate `templateID` rows inside `reports/FilingIndicators.csv`. |
-| **`Error 720`** | CSV Filenames & Presence | Verifies exact lowercase table CSV filenames (`reports/b_01.01.csv`..`reports/b_99.01.csv`), exact casing for `parameters.csv` and `FilingIndicators.csv`, rejects unexpected `.csv` files in `reports/`, and flags missing declared table files. |
-| **`Error 809`** | Encoding & Delimiters | Rejects UTF-8 BOM (`0xEF 0xBB 0xBF`), invalid UTF-8 byte sequences, Unicode replacement characters (`U+FFFD`), and semicolon (`;`) CSV delimiters across package files. |
-| **`Error 306`** | Date Format | Rejects non-ISO dates (`DD/MM/YYYY`, `DD.MM.YYYY`, invalid calendar dates) in `parameters.csv` and table date columns; requires strict ISO 8601 `YYYY-MM-DD`. |
-| **`Error 305`** | Numbers & EBA Enums | Rejects currency symbols and thousands separators in numeric/monetary columns (e.g. `€420,000` or `1,200,000`), and enforces EBA DPM 4.0 prefixes (`eba_GA:<ISO2>` for countries, `eba_CU:<ISO3>` for currencies). |
-| **`Error 714`** | Report Parameters | Validates `reports/parameters.csv` `entityID` syntax (`rs:<20-CHAR-LEI>.IND` or `.CON`), ISO `refPeriod` (`YYYY-MM-DD`), and `iso4217:` prefixed `baseCurrency`. |
-| **`VR_2` / `VR_16`** | Offline LEI Checksum | Validates every 20-character ISO 17442 LEI in `parameters.csv`, `b_01.01.csv`, `b_01.02.csv`, and `b_05.01.csv` locally using ISO 7064 Mod-97-10 check digits (**zero network calls**). |
-| **`R805`** | Primary Keys | Detects duplicate primary keys across all 15 ITS (EU) 2024/2956 templates. |
-| **`R807`** | Cross-Table Foreign Keys | Verifies referential integrity across contracts (`B_02.01`), entities (`B_01.01`/`B_01.02`), ICT providers (`B_05.01`), functions (`B_06.01`), and child tables (`B_01.03`, `B_02.02`, `B_02.03`, `B_03.01`–`B_03.03`, `B_04.01`, `B_05.02`, `B_07.01`). |
-| **`v8855_m`** | Ultimate Parent Row | Verifies every Ultimate Parent Undertaking referenced in `B_05.01.c0110` has its own standalone master row in `B_05.01.c0010`. |
-| **`v8872_m`** | Conditional Data Storage | Verifies that whenever `B_02.02.c0140` indicates data storage (`Yes` / `true` / `eba_BT:x28`), both `c0150` (storage location) and `c0160` (data management location) are populated. |
-| **`B_05.02-RANK`** | Supply Chain Ranks | Verifies ICT service supply chain ranks (`B_05.02.c0050`) per contract are consecutive integers starting at `1` (`1, 2, 3, ...`) with zero gaps. |
-| **`GLEIF-*`** | Optional Live GLEIF (`check-gleif: true`) | Strictly opt-in: checks `ISSUED` status, legal name drift, country mismatch, and 30-day renewal warnings directly against the public `api.gleif.org` API. |
+| **`Error 704`** | Filing Indicator Boolean Values | Rejects non-canonical `reported` values in `reports/FilingIndicators.csv` (e.g. `TRUE`, `FALSE`, `1`, `0`, localized Excel `WAHR`/`VRAI`, whitespace-padded, or empty cells; requires exact lowercase English `true`). |
+| **`Error 808`** | All 15 Filing Indicators Required | Enforces that **all 15** ITS (EU) 2024/2956 templates (`B_01.01` through `B_99.01`) are declared in `reports/FilingIndicators.csv` with exact uppercase `templateID` and exact lowercase `reported=true` (rejecting `reported=false`, missing, unrecognized, or whitespace-padded codes — empty tables must be submitted as header-only UTF-8 CSV files). |
+| **`Error 723`** | Parameters Header Row | Enforces exact lowercase, whitespace-free, BOM-free, comma-delimited 2-column `"name,value"` header on line 1 of `reports/parameters.csv`. |
+| **`Error 714`** | Report Parameters & Entity Alignment | Validates `reports/parameters.csv` `entityID` syntax (`rs:<20-CHAR-LEI>.IND/.CON/.SUB` or `lei:<20-CHAR-LEI>` in uppercase per EBA Filing Rules v5.10 Rule 3.6, matching `B_01.01.c0010`), valid `refPeriod` (`YYYY-MM-DD`, years `1970`–`2999`), exact `iso4217:<ISO3>` `baseCurrency`, and optional BCP 47 `baseLanguage`. |
+| **`xbrlce:unreferencedParameter`** | EBA 4.0 Final Parameter Set | Rejects unreferenced or wrong-case keys in `reports/parameters.csv` (such as COREP/FINREP leftovers `decimalsPercentage` or `decimalsPure`), allowing only the 6 EBA 4.0 `dora.json` parameters (`entityID`, `refPeriod`, `baseCurrency`, `decimalsInteger`, `decimalsMonetary`, optional `baseLanguage`). |
+| **`xbrlce:invalidDecimalsValue`** | OIM xBRL-CSV Decimals Syntax | Enforces a plain integer (e.g. `0`, `-3`) or exact literal `#none` without surrounding whitespace for all `decimals*` parameters in `reports/parameters.csv`. |
+
+### Data Types, Dates, Closed-Domain Enumerations & Hierarchy Codes
+
+| Rule Code | Scope | What Is Validated Deterministically |
+| --- | --- | --- |
+| **`Error 305`** | Numeric Facts & Country/Currency Enums | Rejects currency symbols, thousands separators, negative/scientific/hex values, and placeholder strings in numeric/monetary columns (`B_01.02.c0110`, `B_02.01.c0050`, `B_05.01.c0100`, including mandatory `c0100` for direct ICT providers), and enforces exact `eba_GA:<ISO2>` (or `eba_GA:qx2007` where permitted) countries and `eba_CU:<ISO3>` currencies. |
+| **`Error 306`** | ISO 8601 Date Format | Rejects non-ISO dates (`DD/MM/YYYY`, `DD.MM.YYYY`, impossible calendar dates, or indefinite text markers) in `parameters.csv` and date columns (`B_01.01.c0060`, `B_01.02.c0070–c0090`, `B_02.02.c0070–c0080`, `B_06.01.c0070`, `B_07.01.c0070`). |
+| **`Error 330`** | ESA Strict Calendar Dates | Rejects malformed, unpadded, non-calendar, or free-text date facts (including indefinite contract tokens like `unbefristet`/`evergreen`, requiring official sentinel `9999-12-31`) across table date columns. |
+| **`Error 331`** | ESA Strict Integer Metrics | Enforces whole non-negative integers (no floats, decimal suffixes, scientific notation, negatives, or text placeholders) in integer columns (`B_02.02.c0100–c0110`, `B_05.02.c0050`, `B_06.01.c0080–c0090`). |
+| **`ISO-8601-DATE`** | Contractual Date Range & Sentinel | Blocks inverted contractual date ranges (`B_02.02.c0070 > c0080`) and warns on blank `B_02.02.c0080` end dates (recommending `YYYY-MM-DD` or `9999-12-31` for indefinite contracts). |
+| **`Error 503`** | ESA / CSSF Restricted Hierarchy Codes | Blocking validation of exact EBA 4.0 closed lists on `B_01.02.c0050` (`eba_RP:x21`, `x53`, `x551`, `x56`, `x210`) and `B_04.01.c0030` (`eba_ZZ:x838`, `x839`), plus warning checks on `eba_CT:x...` entity/person types, `eba_GA:<ISO2>`/`qx2007` geography keys (including mandatory `B_02.02.c0130`/`c0150`/`c0160`), and `eba_qCO:qx2000..qx2005` provider identifier schemes. |
+| **`enumie:InvalidFactValue`** | OIM Closed-Domain Enumerations | Enforces exact case-sensitive EBA DPM 4.0 namespace prefixes and valid closed-domain members (rejecting wrong prefixes, wrong casing, leading/trailing whitespace, and bare unprefixed values) across closed-domain columns in `B_01.01`, `B_01.02`, `B_01.03`, `B_02.01`, `B_02.02`, `B_03.02`, `B_04.01`, `B_05.01`, `B_05.02`, `B_06.01`, and `B_07.01`. |
+
+### Keys, Referential Integrity & Cross-Table Consistency
+
+| Rule Code | Scope | What Is Validated Deterministically |
+| --- | --- | --- |
+| **`Error 805`** | Empty Primary Keys | Rejects open-table rows with blank/missing required primary key columns across all 15 templates. |
+| **`R805`** | Duplicate Primary Keys | Detects duplicate primary and composite keys across all 15 ITS (EU) 2024/2956 templates. |
+| **`R807`** | Cross-Table Foreign Keys | Verifies referential integrity across contracts (`B_02.01`), entities (`B_01.01`/`B_01.02`), branches (`B_01.03` via `B_04.01.c0040` when `c0030=eba_ZZ:x838`), ICT providers (`B_05.01`), functions (`B_06.01`), and child tables (`B_01.03`, `B_02.02`, `B_02.03`, `B_03.01`–`B_03.03`, `B_04.01`, `B_05.02`, `B_07.01`). |
+| **`BAF-705-LEI-DRIFT`** | BaFin MVP Type 705 LEI Drift | Detects cross-table entity LEI mismatches between `B_01.01`/`B_01.03`/`B_02.02`/`B_03.01`/`B_03.03`/`B_04.01`/`B_06.01` and `B_01.01`/`B_01.02`, and provider LEI mismatches between `B_02.02`/`B_03.02`/`B_05.02`/`B_07.01` and `B_05.01`. |
+| **`DQ-PLACEHOLDER`** | CBI / EBA Data Quality Placeholders | Rejects placeholder entries (`DUMMY`, `9999999DUMMY99999999`, `Not applicable`, `N/A`, `TBD`, `None`, `TEST`) in `B_01.01`, `B_01.02`, `B_05.01`, and `B_05.02`. |
+
+### Entity, Contract, Function & ICT Supply Chain Rules (EBA & CSSF 2027)
+
+| Rule Code | Scope | What Is Validated Deterministically |
+| --- | --- | --- |
+| **`B_01.02-ASSETS`** | Mandatory Total Assets (CSSF 2027) | Requires a plain non-negative numeric Total Assets value in `B_01.02.c0110` for every financial entity in scope. |
+| **`B_02.01-C0030`** | Overarching Contract Reference | Requires every subsequent/associated contract (`eba_CO:x3`) in `B_02.01` to reference a distinct existing overarching contract (`eba_CO:x2`) in `c0030` (rejecting blank, self-referencing, orphan, or non-overarching targets). |
+| **`v8855_m`** | Ultimate Parent Master Row | Verifies every Ultimate Parent Undertaking referenced in `B_05.01.c0110` has its own standalone master row in `B_05.01.c0010`. |
+| **`v8872_m`** | Conditional Data Storage Locations | Verifies that whenever `B_02.02.c0140` indicates data storage (`eba_BT:x28` / `Yes` / `true`), both `c0150` (storage location) and `c0160` (data management/processing location) are populated. |
+| **`B_06.01-FUNCTIONS`** | Multi-Entity Function Coverage (CSSF 2027) | In multi-entity registers, verifies every financial entity appearing in `B_02.02` has at least one function row defined in `B_06.01`. |
+| **`B_05.02-RANK`** | Supply Chain Ranks | Verifies ICT service supply chain ranks (`B_05.02.c0050`) per `(contract, ICT service)` chain start strictly at `1` and increment consecutively (`1, 2, 3, ...`) with zero gaps. |
+| **`B_05.02-CYCLE`** | Supply Chain Acyclicity (DAG) | Detects directed circular subcontracting dependencies within each `(contract, ICT service)` supply chain in `B_05.02`. |
+| **`B_05.02-DUP-EDGE`** | Duplicate Supply Chain Edges | Detects duplicate `(contract, ICT service, provider, recipient)` subcontracting edges in `B_05.02` with conflicting ranks or normalized identifier/rank duplicates (such as `01` vs `1`). |
+
+### ISO 17442 LEI Checksum, EUID, Cross-Table Consistency & Optional Live GLEIF
+
+| Rule Code | Scope | What Is Validated Deterministically |
+| --- | --- | --- |
+| **`VR_2`** | Reporting Entity LEI (`B_01.01` & `parameters.csv`) | Requires non-empty `B_01.01`, validates 20-character ISO 17442 Mod-97-10 LEI check digits locally (**zero network calls**), checks cross-table legal name/country consistency, and reconciles against live GLEIF when `check-gleif: true`. |
+| **`VR_12`** | In-Scope Financial Entity LEIs (`B_01.02`) | Requires non-empty `B_01.02`, validates ISO 17442 Mod-97-10 LEI check digits in `c0010` and parent `c0060`, checks cross-table consistency, and reconciles against live GLEIF when `check-gleif: true`. |
+| **`VR_23`** | Branch Head-Office LEI (`B_01.03`) | Validates ISO 17442 Mod-97-10 LEI check digits in `B_01.03.c0020` and reconciles against live GLEIF when `check-gleif: true`. |
+| **`VR_71`** | ICT Provider LEI (`B_05.01`) | Validates ISO 17442 Mod-97-10 LEI check digits in `B_05.01.c0010`, checks cross-table legal name/country consistency, and reconciles against live GLEIF when `check-gleif: true`. |
+| **`VR_72`** | EEA BRIS EUID vs. Non-EEA LEI Regime | Enforces BRIS EUID syntax (`<EEA-CC><Register>.<Number>`) and headquarters country match for EEA providers, requires LEI or BRIS EUID for EEA legal persons, and mandates a valid 20-character LEI (blocking EUID) for non-EEA legal-entity ICT providers in `B_05.01`. |
+| **`VR_77`** | Ultimate Parent & Supply Chain LEIs | Validates ISO 17442 Mod-97-10 LEI check digits in `B_05.01.c0110` and `B_05.02` (`c0030`/`c0060`), plus live GLEIF reconciliation when `check-gleif: true`. |
+| **`B_05.01-PROVIDER-ID`** | Missing Provider Identifier | Blocks `B_05.01` provider rows missing a required identifier in `c0010` (for EEA providers or non-EEA natural persons). |
+| **`GLEIF-RENEWAL-30D`** | Optional Live GLEIF Renewal (`check-gleif: true`) | Strictly opt-in (`false` by default): warns when an `ISSUED` LEI is due for GLEIF renewal within 30 days (non-`ISSUED` status, legal name drift, and country mismatch block under the table's `VR_*` code; fictional `999900...` sample LEIs are skipped offline). |
 
 ---
 
@@ -135,7 +192,7 @@ steps:
 
 - **0 outbound network calls by default:** When `check-gleif` is `false` (the default), this Action performs **zero** HTTP requests — no analytics, no license check, no SaaS API call, and no phone-home to any server.
 - **Strictly opt-in public GLEIF lookups:** When `check-gleif: "true"` is explicitly enabled, only the public 20-character LEI identifiers are queried directly against the official public GLEIF API (`https://api.gleif.org/api/v1/lei-records/<LEI>`). Contract schedules, costs, and entity tables are never transmitted.
-- **Hardened archive & path safety:** Rejects path traversal, symlinks escaping `$GITHUB_WORKSPACE`, ZIP path-traversal (`../`) entries, and enforces strict archive entry count and uncompressed byte limits.
+- **Hardened archive & path safety:** Rejects path traversal, symlinks escaping `$GITHUB_WORKSPACE`, ZIP path-traversal (`../`) entries, ZIP64/encrypted/polyglot archives, and enforces strict archive entry count and uncompressed byte limits.
 
 ---
 
@@ -143,7 +200,7 @@ steps:
 
 Catching EBA errors in CI is step one. When an NCA submission window opens (CSSF eDesk, BaFin MVP, CBI Portal, DNB/AFM, ACPR OneGate), compliance teams also need clean repaired archives, audit-ready evidence, and year-round LEI monitoring:
 
-- **Try the free browser-local validator (0 bytes uploaded):** [DoraFolio DORA RoI Validator](https://dorafolio.zybric.com/tools/dora-roi-validator)
+- **Try the free browser-local validator (0 bytes uploaded):** [DoraFolio DORA RoI Validator](https://dorafolio.zybric.com/validator)
 - **Upgrade for full filing & audit workflows:** [DoraFolio Pricing](https://dorafolio.zybric.com/pricing) — 1-click browser-local xBRL-CSV Auto-Repair, Board & Auditor PDF validation certificates, weekly live GLEIF LEI expiry alerts, and a tamper-evident Article 28(3) SHA-256 audit ledger.
 
 ---
@@ -154,9 +211,8 @@ No `npm install` is required — this Action uses only Node 20+ built-ins:
 
 ```bash
 npm run build        # Deterministically build dist/index.mjs from src/
-npm run build:check  # Verify dist/index.mjs matches src/ byte-for-byte
-npm run typecheck    # Run Node syntax checks across all modules
-npm test             # Run unit, security, and end-to-end tests
+npm run check:build  # Verify dist/index.mjs matches src/ byte-for-byte
+npm run check:types  # Run Node syntax checks and native ESM import verification
 ```
 
 ## License

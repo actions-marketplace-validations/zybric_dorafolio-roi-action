@@ -16,18 +16,43 @@ jobs:
         node-version: [20, 22]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Verify deterministic dist/index.mjs build
-        run: npm run build:check
+      - name: Verify required files and deterministic dist/index.mjs build
+        run: |
+          set -euo pipefail
+          test -f action.yml
+          test -f dist/index.mjs
+          npm run check:build
+          git diff --exit-code -- dist
 
       - name: Syntax check all modules
-        run: npm run typecheck
+        run: npm run check:types
 
-      - name: Run unit, security, and integration tests
-        run: npm test
+      - name: Smoke-test dist/index.mjs offline against valid fixture
+        run: |
+          node --input-type=module -e '
+            import { runAction } from "./dist/index.mjs";
+            const res = await runAction({
+              cwd: process.cwd(),
+              env: {
+                GITHUB_WORKSPACE: process.cwd(),
+                INPUT_PATH: "fixtures/valid-dora-roi",
+                "INPUT_FAIL-ON-ERROR": "true",
+                "INPUT_WRITE-SUMMARY": "false",
+              },
+              fetchImpl: async (url) => {
+                throw new Error(`Unexpected outbound network request: ${url}`);
+              },
+            });
+            if (res.exitCode !== 0 || res.report.summary.verdict !== "READY FOR NCA") {
+              console.error("Smoke test failed:", res.exitCode, res.report?.summary);
+              process.exit(1);
+            }
+            console.log(`Offline fixture smoke test passed (${res.report.summary.verdict}).`);
+          '

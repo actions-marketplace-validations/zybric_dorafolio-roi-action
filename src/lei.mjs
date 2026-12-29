@@ -15,7 +15,7 @@ export const normalizeLei = (raw) =>
     .replaceAll(/\s+/gu, "");
 
 export const isValidLeiSyntax = (raw) =>
-  LEI_FORMAT_PATTERN.test(normalizeLei(raw));
+  typeof raw === "string" && LEI_FORMAT_PATTERN.test(raw);
 
 export const computeIso7064Mod97 = (lei) => {
   const normalized = normalizeLei(lei);
@@ -44,12 +44,45 @@ export const computeIso7064Mod97 = (lei) => {
 
 export const isValidLeiChecksum = (raw) => computeIso7064Mod97(raw) === 1;
 
-const normalizeLegalName = (value) =>
+const FICTIONAL_SAMPLE_LEI_PREFIX = "999900";
+
+export const isFictionalSampleLei = (raw) => {
+  const normalized = normalizeLei(raw);
+
+  return (
+    isValidLeiSyntax(normalized) &&
+    normalized.startsWith(FICTIONAL_SAMPLE_LEI_PREFIX) &&
+    !normalized.includes("DUMMY")
+  );
+};
+
+export const partitionLiveGleifLeis = (leis) => {
+  const uniqueValid = [...new Set(leis.map(normalizeLei))].filter(
+    (code) => isValidLeiSyntax(code) && isValidLeiChecksum(code)
+  );
+  const fictionalSampleLeis = [];
+  const liveLookupLeis = [];
+
+  for (const code of uniqueValid) {
+    if (isFictionalSampleLei(code)) {
+      fictionalSampleLeis.push(code);
+    } else {
+      liveLookupLeis.push(code);
+    }
+  }
+
+  return { fictionalSampleLeis, liveLookupLeis };
+};
+
+export const normalizeLegalName = (value) =>
   String(value ?? "")
+    .normalize("NFKC")
     .trim()
     .toUpperCase()
-    .replaceAll(/[.,'"`]/gu, "")
-    .replaceAll(/\s+/gu, " ");
+    .replaceAll(/[.'"‘’“”`´]/gu, "")
+    .replaceAll(/[,;:/()\-–—_]/gu, " ")
+    .replaceAll(/\s+/gu, " ")
+    .trim();
 
 export const isRenewalWithinDays = (
   nextRenewalDate,
@@ -185,17 +218,15 @@ export const fetchGleifRecordsBatch = async (
   leis,
   { fetchImpl = fetch, maxLookups = MAX_GLEIF_LOOKUPS, nowMs = Date.now() } = {}
 ) => {
-  const uniqueLeis = [...new Set(leis.map(normalizeLei))].filter(
-    (lei) => isValidLeiSyntax(lei) && isValidLeiChecksum(lei)
-  );
-  const limited = uniqueLeis.slice(0, maxLookups);
-  const truncated = uniqueLeis.length > limited.length;
+  const { fictionalSampleLeis, liveLookupLeis } = partitionLiveGleifLeis(leis);
+  const limited = liveLookupLeis.slice(0, maxLookups);
+  const truncated = liveLookupLeis.length > limited.length;
   const recordsByLei = new Map();
   const warnings = [];
 
   if (truncated) {
     warnings.push(
-      `Opt-in GLEIF lookup capped at ${maxLookups} unique LEIs (skipped ${uniqueLeis.length - limited.length}).`
+      `Opt-in GLEIF lookup capped at ${maxLookups} unique LEIs (skipped ${liveLookupLeis.length - limited.length}).`
     );
   }
 
@@ -221,6 +252,7 @@ export const fetchGleifRecordsBatch = async (
 
   return {
     recordsByLei,
+    skippedSampleLeis: fictionalSampleLeis,
     truncated,
     warnings,
   };
