@@ -258,6 +258,8 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
   const parameters = Object.create(null);
   const rawParameters = Object.create(null);
   const parameterRows = Object.create(null);
+  const duplicateParameters = [];
+  const seenTrimmedKeys = new Map();
   const headerLength = matrix[0]?.length ?? 0;
 
   for (let rowIndex = 0; rowIndex < matrix.length; rowIndex += 1) {
@@ -278,20 +280,38 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
       });
     }
 
-    const key = (row[0] ?? "").trim();
+    const rawKey = row[0] ?? "";
+    const trimmedKey = rawKey.trim();
     const rawValue = row[1] ?? "";
     const value = rawValue.trim();
 
-    if (key.length === 0 || (rowIndex === 0 && key.toLowerCase() === "name")) {
+    if (
+      trimmedKey.length === 0 ||
+      (rowIndex === 0 && trimmedKey.toLowerCase() === "name")
+    ) {
       continue;
     }
 
-    parameters[key] = value;
-    rawParameters[key] = rawValue;
-    parameterRows[key] = rowIndex + 1;
+    const firstRowNumber = seenTrimmedKeys.get(trimmedKey);
+
+    if (firstRowNumber === undefined) {
+      seenTrimmedKeys.set(trimmedKey, rowIndex + 1);
+    } else {
+      duplicateParameters.push({
+        firstRowNumber,
+        key: trimmedKey,
+        rowNumber: rowIndex + 1,
+      });
+    }
+
+    if (!Object.hasOwn(parameters, rawKey)) {
+      parameters[rawKey] = value;
+      rawParameters[rawKey] = rawValue;
+      parameterRows[rawKey] = rowIndex + 1;
+    }
   }
 
-  return { parameterRows, parameters, rawParameters };
+  return { duplicateParameters, parameterRows, parameters, rawParameters };
 };
 
 const parseFilingIndicatorRows = (matrix, filePath) => {
@@ -864,11 +884,13 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         });
       }
 
-      const { parameterRows, parameters, rawParameters } = parseParametersRows(
-        parsedCsv.rows,
-        normalizedPath,
-        state.csvStructuralErrors
-      );
+      const { duplicateParameters, parameterRows, parameters, rawParameters } =
+        parseParametersRows(
+          parsedCsv.rows,
+          normalizedPath,
+          state.csvStructuralErrors
+        );
+      state.duplicateParameters = duplicateParameters;
       state.hasParametersCsv = true;
       state.parametersPath = normalizedPath;
       state.parametersRawHeaderLine = extractRawCsvFirstLine(
@@ -1016,6 +1038,7 @@ export const parsePackageFromEntries = (
     backslashesFound: false,
     csvStructuralErrors: [],
     disallowedTopLevelDirs: new Set(),
+    duplicateParameters: [],
     encodingIssues: [],
     filenameIssues: [],
     filingIndicators: null,
@@ -1097,6 +1120,9 @@ export const parsePackageFromEntries = (
       backslashesFound: state.backslashesFound,
       csvStructuralErrors: state.csvStructuralErrors,
       duplicateEntries,
+      ...(state.duplicateParameters.length > 0
+        ? { duplicateParameters: state.duplicateParameters }
+        : {}),
       filingIndicatorsPath: state.filingIndicatorsPath,
       ...(state.footNotesCsvPath
         ? { footNotesCsvPath: state.footNotesCsvPath }

@@ -6,7 +6,17 @@ import {
   MAX_GLEIF_LOOKUPS,
 } from "./constants.mjs";
 
-const LEI_FORMAT_PATTERN = /^[A-Z0-9]{20}$/u;
+const LEI_FORMAT_PATTERN = /^[A-Z0-9]{18}[0-9]{2}$/u;
+const LEI_CHECK_DIGITS_MIN = 2;
+const LEI_CHECK_DIGITS_MAX = 98;
+
+const hasValidLeiCheckDigitRange = (lei) => {
+  const checkDigits = Number(lei.slice(18, 20));
+
+  return (
+    checkDigits >= LEI_CHECK_DIGITS_MIN && checkDigits <= LEI_CHECK_DIGITS_MAX
+  );
+};
 
 export const normalizeLei = (raw) =>
   String(raw ?? "")
@@ -15,12 +25,17 @@ export const normalizeLei = (raw) =>
     .replaceAll(/\s+/gu, "");
 
 export const isValidLeiSyntax = (raw) =>
-  typeof raw === "string" && LEI_FORMAT_PATTERN.test(raw);
+  typeof raw === "string" &&
+  LEI_FORMAT_PATTERN.test(raw) &&
+  hasValidLeiCheckDigitRange(raw);
 
 export const computeIso7064Mod97 = (lei) => {
   const normalized = normalizeLei(lei);
 
-  if (!LEI_FORMAT_PATTERN.test(normalized)) {
+  if (
+    !LEI_FORMAT_PATTERN.test(normalized) ||
+    !hasValidLeiCheckDigitRange(normalized)
+  ) {
     return -1;
   }
 
@@ -107,19 +122,25 @@ export const evaluateGleifDrift = ({
   expectedName,
   record,
 }) => {
+  const statusUpper = record.registrationStatus?.trim().toUpperCase() ?? "";
+  const lookupFailed =
+    (record.source === "error" && statusUpper !== "INVALID_CHECKSUM") ||
+    statusUpper === "LOOKUP_UNAVAILABLE" ||
+    statusUpper === "RATE_LIMITED";
+
   const statusIssue =
-    !record.found ||
-    (record.registrationStatus !== null &&
-      record.registrationStatus.toUpperCase() !== "ISSUED");
+    !lookupFailed &&
+    (!record.found ||
+      (record.registrationStatus !== null && statusUpper !== "ISSUED"));
 
   const nameMatch =
-    !expectedName || !record.legalName
+    lookupFailed || !record.found || !expectedName || !record.legalName
       ? true
       : normalizeLegalName(expectedName) ===
         normalizeLegalName(record.legalName);
 
   const countryMatch =
-    !expectedCountry || !record.country
+    lookupFailed || !record.found || !expectedCountry || !record.country
       ? true
       : expectedCountry.trim().toUpperCase() ===
         record.country.trim().toUpperCase();
@@ -130,6 +151,7 @@ export const evaluateGleifDrift = ({
     expectedName,
     expiresWithin30Days: Boolean(record.expiresWithin30Days),
     lei: record.lei,
+    lookupFailed,
     nameMatch,
     record,
     statusIssue,

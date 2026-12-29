@@ -215,11 +215,13 @@ export const isStrictIsoDate = (raw) => {
 };
 
 export const isValidReportingPeriodDate = (raw) => {
-  if (!isStrictIsoDate(raw)) {
+  const str = String(raw ?? "");
+
+  if (str !== str.trim() || !isStrictIsoDate(str)) {
     return false;
   }
 
-  const year = Number(String(raw).trim().slice(0, 4));
+  const year = Number(str.slice(0, 4));
 
   return year >= 1970 && year <= 2999;
 };

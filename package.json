@@ -1,6 +1,6 @@
 {
   "name": "dorafolio-roi",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "description": "Zero-dependency Node 20 GitHub Action to deterministically validate EBA DORA Register of Information (ITS (EU) 2024/2956 / DPM 4.0) xBRL-CSV packages offline in CI.",
   "license": "MIT",

@@ -604,36 +604,69 @@ const CDE_B0601_IMPACT_SPEC = cdeMakeXCodeSpec({
 
 const CDE_B0701_QCO_ONLY_SPECS = [cdeMakeQcoSpec("B_07.01", "c0030", true)];
 
+const CDE_VALID_B0701_SUBSTITUTABILITY_MEMBERS = new Set([
+  "x959",
+  "x960",
+  "x961",
+  "x962",
+]);
+
+const CDE_VALID_B0701_NON_SUBSTITUTABLE_REASON_MEMBERS = new Set([
+  "x963",
+  "x964",
+  "x965",
+]);
+
+const CDE_VALID_B0701_REINTEGRATION_MEMBERS = new Set([
+  "x0",
+  "x798",
+  "x966",
+  "x967",
+]);
+
+const CDE_VALID_B0701_DISCONTINUATION_IMPACT_MEMBERS = new Set([
+  "x791",
+  "x792",
+  "x793",
+  "x799",
+]);
+
 const CDE_B0701_OFFICIAL_SPECS = [
   cdeMakeQcoSpec("B_07.01", "c0030", true),
   cdeMakeIctServiceSpec("B_07.01", "c0040"),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0050",
-    domainSummary: "ICT provider substitutability (eba_ZZ:x...)",
+    domainSummary:
+      "ICT provider substitutability (eba_ZZ:x959, x960, x961, or x962)",
     example: "eba_ZZ:x961",
+    members: CDE_VALID_B0701_SUBSTITUTABILITY_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0060",
-    domainSummary: "reason non-substitutable (eba_ZZ:x...)",
+    domainSummary: "reason non-substitutable (eba_ZZ:x963, x964, or x965)",
     example: "eba_ZZ:x963",
+    members: CDE_VALID_B0701_NON_SUBSTITUTABLE_REASON_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
   cdeMakeBooleanSpec("B_07.01", "c0080", false),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0090",
-    domainSummary: "reintegration possibility (eba_ZZ:x...)",
+    domainSummary: "reintegration possibility (eba_ZZ:x798, x966, x967, or x0)",
     example: "eba_ZZ:x966",
+    members: CDE_VALID_B0701_REINTEGRATION_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0100",
-    domainSummary: "impact of discontinuing ICT services (eba_ZZ:x...)",
+    domainSummary:
+      "impact of discontinuing ICT services (eba_ZZ:x791, x792, x793, or x799)",
     example: "eba_ZZ:x793",
+    members: CDE_VALID_B0701_DISCONTINUATION_IMPACT_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
   cdeMakeTriStateBooleanSpec("B_07.01", "c0110", false),

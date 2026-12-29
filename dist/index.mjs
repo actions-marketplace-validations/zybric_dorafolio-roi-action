@@ -10,7 +10,7 @@ import { inflateRawSync } from "node:zlib";
 // --- constants.mjs ---
 
 const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-const ACTION_VERSION = "1.2.0";
+const ACTION_VERSION = "1.2.1";
 
 const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
@@ -861,11 +861,13 @@ const isStrictIsoDate = (raw) => {
 };
 
 const isValidReportingPeriodDate = (raw) => {
-  if (!isStrictIsoDate(raw)) {
+  const str = String(raw ?? "");
+
+  if (str !== str.trim() || !isStrictIsoDate(str)) {
     return false;
   }
 
-  const year = Number(String(raw).trim().slice(0, 4));
+  const year = Number(str.slice(0, 4));
 
   return year >= 1970 && year <= 2999;
 };
@@ -2514,6 +2516,8 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
   const parameters = Object.create(null);
   const rawParameters = Object.create(null);
   const parameterRows = Object.create(null);
+  const duplicateParameters = [];
+  const seenTrimmedKeys = new Map();
   const headerLength = matrix[0]?.length ?? 0;
 
   for (let rowIndex = 0; rowIndex < matrix.length; rowIndex += 1) {
@@ -2534,20 +2538,38 @@ const parseParametersRows = (matrix, filePath, csvStructuralErrors) => {
       });
     }
 
-    const key = (row[0] ?? "").trim();
+    const rawKey = row[0] ?? "";
+    const trimmedKey = rawKey.trim();
     const rawValue = row[1] ?? "";
     const value = rawValue.trim();
 
-    if (key.length === 0 || (rowIndex === 0 && key.toLowerCase() === "name")) {
+    if (
+      trimmedKey.length === 0 ||
+      (rowIndex === 0 && trimmedKey.toLowerCase() === "name")
+    ) {
       continue;
     }
 
-    parameters[key] = value;
-    rawParameters[key] = rawValue;
-    parameterRows[key] = rowIndex + 1;
+    const firstRowNumber = seenTrimmedKeys.get(trimmedKey);
+
+    if (firstRowNumber === undefined) {
+      seenTrimmedKeys.set(trimmedKey, rowIndex + 1);
+    } else {
+      duplicateParameters.push({
+        firstRowNumber,
+        key: trimmedKey,
+        rowNumber: rowIndex + 1,
+      });
+    }
+
+    if (!Object.hasOwn(parameters, rawKey)) {
+      parameters[rawKey] = value;
+      rawParameters[rawKey] = rawValue;
+      parameterRows[rawKey] = rowIndex + 1;
+    }
   }
 
-  return { parameterRows, parameters, rawParameters };
+  return { duplicateParameters, parameterRows, parameters, rawParameters };
 };
 
 const parseFilingIndicatorRows = (matrix, filePath) => {
@@ -3120,11 +3142,13 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
         });
       }
 
-      const { parameterRows, parameters, rawParameters } = parseParametersRows(
-        parsedCsv.rows,
-        normalizedPath,
-        state.csvStructuralErrors
-      );
+      const { duplicateParameters, parameterRows, parameters, rawParameters } =
+        parseParametersRows(
+          parsedCsv.rows,
+          normalizedPath,
+          state.csvStructuralErrors
+        );
+      state.duplicateParameters = duplicateParameters;
       state.hasParametersCsv = true;
       state.parametersPath = normalizedPath;
       state.parametersRawHeaderLine = extractRawCsvFirstLine(
@@ -3272,6 +3296,7 @@ const parsePackageFromEntries = (
     backslashesFound: false,
     csvStructuralErrors: [],
     disallowedTopLevelDirs: new Set(),
+    duplicateParameters: [],
     encodingIssues: [],
     filenameIssues: [],
     filingIndicators: null,
@@ -3353,6 +3378,9 @@ const parsePackageFromEntries = (
       backslashesFound: state.backslashesFound,
       csvStructuralErrors: state.csvStructuralErrors,
       duplicateEntries,
+      ...(state.duplicateParameters.length > 0
+        ? { duplicateParameters: state.duplicateParameters }
+        : {}),
       filingIndicatorsPath: state.filingIndicatorsPath,
       ...(state.footNotesCsvPath
         ? { footNotesCsvPath: state.footNotesCsvPath }
@@ -3606,7 +3634,17 @@ const loadDoraPackage = (workspaceRoot, rawTargetPath) => {
 
 // --- lei.mjs ---
 
-const LEI_FORMAT_PATTERN = /^[A-Z0-9]{20}$/u;
+const LEI_FORMAT_PATTERN = /^[A-Z0-9]{18}[0-9]{2}$/u;
+const LEI_CHECK_DIGITS_MIN = 2;
+const LEI_CHECK_DIGITS_MAX = 98;
+
+const hasValidLeiCheckDigitRange = (lei) => {
+  const checkDigits = Number(lei.slice(18, 20));
+
+  return (
+    checkDigits >= LEI_CHECK_DIGITS_MIN && checkDigits <= LEI_CHECK_DIGITS_MAX
+  );
+};
 
 const normalizeLei = (raw) =>
   String(raw ?? "")
@@ -3615,12 +3653,17 @@ const normalizeLei = (raw) =>
     .replaceAll(/\s+/gu, "");
 
 const isValidLeiSyntax = (raw) =>
-  typeof raw === "string" && LEI_FORMAT_PATTERN.test(raw);
+  typeof raw === "string" &&
+  LEI_FORMAT_PATTERN.test(raw) &&
+  hasValidLeiCheckDigitRange(raw);
 
 const computeIso7064Mod97 = (lei) => {
   const normalized = normalizeLei(lei);
 
-  if (!LEI_FORMAT_PATTERN.test(normalized)) {
+  if (
+    !LEI_FORMAT_PATTERN.test(normalized) ||
+    !hasValidLeiCheckDigitRange(normalized)
+  ) {
     return -1;
   }
 
@@ -3707,19 +3750,25 @@ const evaluateGleifDrift = ({
   expectedName,
   record,
 }) => {
+  const statusUpper = record.registrationStatus?.trim().toUpperCase() ?? "";
+  const lookupFailed =
+    (record.source === "error" && statusUpper !== "INVALID_CHECKSUM") ||
+    statusUpper === "LOOKUP_UNAVAILABLE" ||
+    statusUpper === "RATE_LIMITED";
+
   const statusIssue =
-    !record.found ||
-    (record.registrationStatus !== null &&
-      record.registrationStatus.toUpperCase() !== "ISSUED");
+    !lookupFailed &&
+    (!record.found ||
+      (record.registrationStatus !== null && statusUpper !== "ISSUED"));
 
   const nameMatch =
-    !expectedName || !record.legalName
+    lookupFailed || !record.found || !expectedName || !record.legalName
       ? true
       : normalizeLegalName(expectedName) ===
         normalizeLegalName(record.legalName);
 
   const countryMatch =
-    !expectedCountry || !record.country
+    lookupFailed || !record.found || !expectedCountry || !record.country
       ? true
       : expectedCountry.trim().toUpperCase() ===
         record.country.trim().toUpperCase();
@@ -3730,6 +3779,7 @@ const evaluateGleifDrift = ({
     expectedName,
     expiresWithin30Days: Boolean(record.expiresWithin30Days),
     lei: record.lei,
+    lookupFailed,
     nameMatch,
     record,
     statusIssue,
@@ -3869,12 +3919,13 @@ const EBA_ZIP_TEMPLATE_LABEL =
 const CBI_ZIP_TEMPLATE_LABEL = "CCCCCC_YYYYMMDD_DORAREG.zip";
 
 const EBA_ZIP_STEM_PATTERN =
-  /^(?<lei>[A-Z0-9]{20})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})_DORA010100_DORA_(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
+  /^(?<lei>[A-Z0-9]{18}[0-9]{2})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})_DORA010100_DORA_(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
 
 const CBI_ZIP_STEM_PATTERN =
   /^(?<cCode>[A-Z0-9]{6})_(?<refDateCompact>\d{8})_DORAREG$/u;
 
-const UNDERSCORE_SCOPE_TYPO_PATTERN = /^[A-Z0-9]{20}_(?:IND|CON)(?:_|$)/iu;
+const UNDERSCORE_SCOPE_TYPO_PATTERN =
+  /^[A-Z0-9]{18}[0-9]{2}_(?:IND|CON)(?:_|$)/iu;
 
 const TIMESTAMP_17_PATTERN =
   /^(?<year>\d{4})(?<month>\d{2})(?<day>\d{2})(?<hour>\d{2})(?<minute>\d{2})(?<second>\d{2})(?<ms>\d{3})$/u;
@@ -3889,7 +3940,7 @@ const EBA_DORA_SEGMENT_PATTERN =
   /^(?<prefix>.+?)_DORA010100_DORA_(?<suffix>.*)$/u;
 
 const EBA_PREFIX_PATTERN =
-  /^(?<lei>[A-Z0-9]{20})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})$/u;
+  /^(?<lei>[A-Z0-9]{18}[0-9]{2})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})$/u;
 
 const EBA_SUFFIX_PATTERN =
   /^(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
@@ -4020,13 +4071,25 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
       issues.push(
         'has an invalid "{20-char-LEI}.{IND|CON}_{CC}" prefix (expected 20 uppercase alphanumeric LEI characters, dot .IND or .CON, and a 2-letter uppercase ISO country code)'
       );
-    } else if (
-      prefixMatch.groups.country &&
-      !ISO_COUNTRY_CODES.has(prefixMatch.groups.country)
-    ) {
-      issues.push(
-        `contains unrecognized 2-letter ISO country code "${prefixMatch.groups.country}"`
-      );
+    } else {
+      if (
+        prefixMatch.groups.lei &&
+        (!isValidLeiSyntax(prefixMatch.groups.lei) ||
+          !isValidLeiChecksum(prefixMatch.groups.lei))
+      ) {
+        issues.push(
+          `contains invalid ISO 17442 LEI "${prefixMatch.groups.lei}" (must end with ISO 7064 check digits 02–98 and satisfy Mod-97-10)`
+        );
+      }
+
+      if (
+        prefixMatch.groups.country &&
+        !ISO_COUNTRY_CODES.has(prefixMatch.groups.country)
+      ) {
+        issues.push(
+          `contains unrecognized 2-letter ISO country code "${prefixMatch.groups.country}"`
+        );
+      }
     }
   }
 
@@ -4085,9 +4148,12 @@ const validateNcaZipFileName = (archiveName) => {
   const ebaMatch = stem.match(EBA_ZIP_STEM_PATTERN);
 
   if (ebaMatch?.groups) {
-    const { country, refDate, timestamp } = ebaMatch.groups;
+    const { country, lei, refDate, timestamp } = ebaMatch.groups;
 
     if (
+      lei &&
+      isValidLeiSyntax(lei) &&
+      isValidLeiChecksum(lei) &&
       country &&
       ISO_COUNTRY_CODES.has(country) &&
       refDate &&
@@ -4746,36 +4812,69 @@ const CDE_B0601_IMPACT_SPEC = cdeMakeXCodeSpec({
 
 const CDE_B0701_QCO_ONLY_SPECS = [cdeMakeQcoSpec("B_07.01", "c0030", true)];
 
+const CDE_VALID_B0701_SUBSTITUTABILITY_MEMBERS = new Set([
+  "x959",
+  "x960",
+  "x961",
+  "x962",
+]);
+
+const CDE_VALID_B0701_NON_SUBSTITUTABLE_REASON_MEMBERS = new Set([
+  "x963",
+  "x964",
+  "x965",
+]);
+
+const CDE_VALID_B0701_REINTEGRATION_MEMBERS = new Set([
+  "x0",
+  "x798",
+  "x966",
+  "x967",
+]);
+
+const CDE_VALID_B0701_DISCONTINUATION_IMPACT_MEMBERS = new Set([
+  "x791",
+  "x792",
+  "x793",
+  "x799",
+]);
+
 const CDE_B0701_OFFICIAL_SPECS = [
   cdeMakeQcoSpec("B_07.01", "c0030", true),
   cdeMakeIctServiceSpec("B_07.01", "c0040"),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0050",
-    domainSummary: "ICT provider substitutability (eba_ZZ:x...)",
+    domainSummary:
+      "ICT provider substitutability (eba_ZZ:x959, x960, x961, or x962)",
     example: "eba_ZZ:x961",
+    members: CDE_VALID_B0701_SUBSTITUTABILITY_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0060",
-    domainSummary: "reason non-substitutable (eba_ZZ:x...)",
+    domainSummary: "reason non-substitutable (eba_ZZ:x963, x964, or x965)",
     example: "eba_ZZ:x963",
+    members: CDE_VALID_B0701_NON_SUBSTITUTABLE_REASON_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
   cdeMakeBooleanSpec("B_07.01", "c0080", false),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0090",
-    domainSummary: "reintegration possibility (eba_ZZ:x...)",
+    domainSummary: "reintegration possibility (eba_ZZ:x798, x966, x967, or x0)",
     example: "eba_ZZ:x966",
+    members: CDE_VALID_B0701_REINTEGRATION_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
-  cdeMakeXCodeSpec({
-    allowedPrefixes: ["eba_ZZ"],
+  cdeMakeFixedSetSpec({
     column: "c0100",
-    domainSummary: "impact of discontinuing ICT services (eba_ZZ:x...)",
+    domainSummary:
+      "impact of discontinuing ICT services (eba_ZZ:x791, x792, x793, or x799)",
     example: "eba_ZZ:x793",
+    members: CDE_VALID_B0701_DISCONTINUATION_IMPACT_MEMBERS,
+    prefix: "eba_ZZ",
     template: "B_07.01",
   }),
   cdeMakeTriStateBooleanSpec("B_07.01", "c0110", false),
@@ -5323,10 +5422,11 @@ const collectClosedDomainEnumIssues = (pkg, context) => {
 // --- validator.mjs ---
 
 const ENTITY_ID_PARAM_PATTERN =
-  /^(?:rs|lei):(?<lei>[A-Z0-9]{20})(?:\.(?:IND|CON|SUB))?$/u;
+  /^rs:(?<lei>[A-Z0-9]{18}(?:0[2-9]|[1-8][0-9]|9[0-8]))(?:\.(?:IND|CON|SUB))?$/u;
 const PLAIN_NUMBER_PATTERN = /^-?\d+(?:\.\d+)?$/u;
 const STRICT_NON_NEGATIVE_NUMERIC_PATTERN = /^\d+(?:\.\d+)?$/u;
-const PLAIN_INTEGER_PATTERN = /^-?\d+$/u;
+const EBA_RULE_2_18_MIN_MONETARY_DECIMALS = -4;
+const XBRL_DECIMALS_CANONICAL_INTEGER_PATTERN = /^(?:0|-?[1-9][0-9]*)$/u;
 const STRICT_NON_NEGATIVE_INTEGER_PATTERN = /^\d+$/u;
 const LEI_TYPE_INDICATORS = new Set(["", "LEI", "EBA_QCO:QX2000"]);
 const EBA_GA_NOT_APPLICABLE_CODE = "eba_GA:qx2007";
@@ -5344,10 +5444,37 @@ const LEGACY_PROVIDER_CODE_SHORTHANDS = new Set([
 const BRIS_EUID_COUNTRY_PREFIXES = new Set([...EEA_COUNTRY_CODES, "EL"]);
 const MISTYPED_LEI_IN_EUID_PATTERN = /^[A-Z0-9]{18}[0-9]{2}$/u;
 
-const isValidXbrlDecimalsValue = (raw) => {
+const parseXbrlDecimalsValue = (raw) => {
   const value = String(raw ?? "");
 
-  return value === "#none" || PLAIN_INTEGER_PATTERN.test(value);
+  if (value === "#none") {
+    return { kind: "none" };
+  }
+
+  if (!XBRL_DECIMALS_CANONICAL_INTEGER_PATTERN.test(value)) {
+    return { kind: "invalid" };
+  }
+
+  if (value === "0") {
+    return {
+      isBelowMinMonetary: false,
+      isZero: true,
+      kind: "integer",
+      raw: value,
+    };
+  }
+
+  const isNegative = value.startsWith("-");
+  const isBelowMinMonetary =
+    isNegative &&
+    (value.length > 2 || Number(value) < EBA_RULE_2_18_MIN_MONETARY_DECIMALS);
+
+  return {
+    isBelowMinMonetary,
+    isZero: false,
+    kind: "integer",
+    raw: value,
+  };
 };
 
 const isValidExactEbaGaCode = (raw) =>
@@ -5668,13 +5795,91 @@ const pushDiag = (acc, item) => {
 
 const VALID_BASE_LANGUAGE_PATTERN = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/u;
 
-const sanitizeActionParamKey = (raw) => {
+const sanitizeActionDiagnosticToken = (raw, maxLength = 48) => {
   const cleaned = String(raw ?? "")
-    .replaceAll(/[\u0000-\u001F\u007F]/gu, " ")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, " ")
     .replaceAll(/\s+/gu, " ")
     .trim();
 
-  return cleaned.length > 48 ? `${cleaned.slice(0, 45)}...` : cleaned;
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+
+  return `${cleaned.slice(0, Math.max(1, maxLength - 3))}...`;
+};
+
+const sanitizeActionParamKey = (raw) => sanitizeActionDiagnosticToken(raw, 48);
+
+const formatActionDecimalsDisplay = (raw) => {
+  if (raw.length === 0) {
+    return '"(blank)"';
+  }
+
+  if (raw.length > 48 || /[\p{Cc}\p{Cf}]/u.test(raw)) {
+    return JSON.stringify(sanitizeActionDiagnosticToken(raw, 48));
+  }
+
+  return JSON.stringify(raw);
+};
+
+const formatActionBoundedIntegerDisplay = (raw) =>
+  raw.length > 32 ? `${raw.slice(0, 29)}...` : raw;
+
+const describeInvalidActionEntityId = (entityId) => {
+  if (entityId.length === 0) {
+    return {
+      guidance:
+        "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), or .SUB (sub-consolidated) with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
+      message: "Missing required entityID parameter in parameters.csv.",
+    };
+  }
+
+  const safeEntityId = sanitizeActionDiagnosticToken(entityId, 64);
+
+  if (entityId !== entityId.trim()) {
+    return {
+      guidance:
+        "Remove leading and trailing whitespace from entityID in reports/parameters.csv and format strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), or .SUB (sub-consolidated) with uppercase ISO 17442 LEI, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: contains forbidden leading or trailing whitespace; expected exact "rs:<20-CHAR-LEI>.IND/.CON/.SUB".`,
+    };
+  }
+
+  const colonIndex = entityId.indexOf(":");
+
+  if (colonIndex === -1) {
+    return {
+      guidance:
+        'Prefix entityID with the exact lowercase "rs:" namespace required by EBA Filing Rule 2.8 and an uppercase 20-character ISO 17442 LEI (e.g. rs:7LTWFZYICNSX8D621K86.IND or rs:7LTWFZYICNSX8D621K86.CON).',
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: missing required lowercase "rs:" namespace prefix per EBA Filing Rule 2.8 (2.8: InappropriateScheme; expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB").`,
+    };
+  }
+
+  if (!entityId.startsWith("rs:")) {
+    const rawPrefix = entityId.slice(0, colonIndex);
+    const prefixLabel =
+      sanitizeActionDiagnosticToken(rawPrefix, 32) || "(empty)";
+
+    return {
+      guidance: `Replace unbound prefix "${prefixLabel}:" with the exact lowercase "rs:" namespace prefix required by EBA Filing Rule 2.8 (e.g. rs:7LTWFZYICNSX8D621K86.IND, .CON, or .SUB).`,
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: EBA Filing Rule 2.8 (2.8: InappropriateScheme / Unbound prefix: ${prefixLabel}). DORA RoI requires the exact lowercase "rs:" namespace prefix (expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB").`,
+    };
+  }
+
+  const subjectPart = entityId.slice(colonIndex + 1);
+
+  if (/[a-z]/u.test(subjectPart)) {
+    return {
+      guidance:
+        "Convert the reporting subject in parameters.csv entityID to strict uppercase per EBA Filing Rules v5.10 Rule 3.6 (the reporting subject must be written in uppercase when it contains alphabetic characters, e.g. rs:7LTWFZYICNSX8D621K86.IND or rs:7LTWFZYICNSX8D621K86.CON).",
+      message: `Invalid entityID "${safeEntityId}" in parameters.csv: reporting subject contains lowercase alphabetic characters. Per EBA Filing Rules v5.10 Rule 3.6, the reporting subject must be written in uppercase when it contains alphabetic characters.`,
+    };
+  }
+
+  return {
+    guidance:
+      "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), or .SUB (sub-consolidated) with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
+    message: `Invalid entityID "${safeEntityId}" in parameters.csv; expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB" with uppercase ISO 17442 LEI.`,
+  };
 };
 
 const buildActionReportJsonIssueDiag = (issue, filePath) => {
@@ -6291,6 +6496,17 @@ const validateLinkTableQamiFacts = (pkg, acc) => {
   }
 };
 
+const isDirectoryPackagePayloadPath = (entryPath) =>
+  entryPath
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter(Boolean)
+    .some((segment) => {
+      const lower = segment.toLowerCase();
+
+      return lower === "reports" || lower === "meta-inf";
+    });
+
 const validateFilenamesAndTablePresence = (pkg, acc) => {
   let has720Error = false;
   const reportedFilenamePaths = new Set();
@@ -6309,25 +6525,34 @@ const validateFilenamesAndTablePresence = (pkg, acc) => {
     });
   }
 
-  if (pkg.manifest.sourceKind === "zip") {
-    for (const strayPath of pkg.unrecognizedFiles ?? []) {
-      if (reportedFilenamePaths.has(strayPath)) {
-        continue;
-      }
-
-      has720Error = true;
-      const fileName = strayPath.split("/").at(-1) ?? strayPath;
-      pushDiag(acc, {
-        column: fileName,
-        filePath: strayPath,
-        guidance:
-          "Remove all non-taxonomy stray files (such as executables, Thumbs.db, Office lock files, backups, or notes) from the xBRL-CSV ZIP archive.",
-        message: `Unexpected non-taxonomy file "${fileName}" found inside ZIP archive at "${strayPath}" (EBA Error 720).`,
-        ruleCode: "Error 720",
-        severity: "blocking",
-        template: strayPath,
-      });
+  for (const strayPath of pkg.unrecognizedFiles ?? []) {
+    if (
+      pkg.manifest.sourceKind !== "zip" &&
+      !isDirectoryPackagePayloadPath(strayPath)
+    ) {
+      continue;
     }
+
+    if (reportedFilenamePaths.has(strayPath)) {
+      continue;
+    }
+
+    has720Error = true;
+    const fileName = strayPath.split("/").at(-1) ?? strayPath;
+    const containerLabel =
+      pkg.manifest.sourceKind === "zip"
+        ? "ZIP archive"
+        : "report package directory";
+    pushDiag(acc, {
+      column: fileName,
+      filePath: strayPath,
+      guidance:
+        "Remove all non-taxonomy stray files (such as executables, Thumbs.db, Office lock files, backups, or notes) from the xBRL-CSV package.",
+      message: `Unexpected non-taxonomy file "${fileName}" found inside ${containerLabel} at "${strayPath}" (EBA Error 720).`,
+      ruleCode: "Error 720",
+      severity: "blocking",
+      template: strayPath,
+    });
   }
 
   const declaredCodes = new Set();
@@ -6672,22 +6897,12 @@ const validateParameters = (pkg, acc) => {
 
   if (!entityMatch?.groups?.lei) {
     has714Error = true;
-    const colonIndex = entityId.indexOf(":");
-    const subjectPart =
-      colonIndex === -1 ? entityId : entityId.slice(colonIndex + 1);
-    const hasLowercaseSubject =
-      entityId.length > 0 && /[a-z]/u.test(subjectPart);
+    const { guidance, message } = describeInvalidActionEntityId(entityId);
     pushDiag(acc, {
       column: "entityID",
       filePath,
-      guidance: hasLowercaseSubject
-        ? "Convert the reporting subject in parameters.csv entityID to strict uppercase per EBA Filing Rules v5.10 Rule 3.6 (the reporting subject must be written in uppercase when it contains alphabetic characters, e.g. rs:7LTWFZYICNSX8D621K86.IND or lei:7LTWFZYICNSX8D621K86)."
-        : "Format entityID strictly as rs:<20-CHAR-LEI>.IND (individual), .CON (consolidated), .SUB (sub-consolidated), or lei:<20-CHAR-LEI> with uppercase ISO 17442 LEI and no surrounding whitespace, e.g. rs:7LTWFZYICNSX8D621K86.IND.",
-      message: hasLowercaseSubject
-        ? `Invalid entityID "${entityId}" in parameters.csv: reporting subject contains lowercase alphabetic characters. Per EBA Filing Rules v5.10 Rule 3.6, the reporting subject must be written in uppercase when it contains alphabetic characters.`
-        : entityId
-          ? `Invalid entityID "${entityId}" in parameters.csv; expected "rs:<20-CHAR-LEI>.IND/.CON/.SUB" or "lei:<20-CHAR-LEI>".`
-          : "Missing required entityID parameter in parameters.csv.",
+      guidance,
+      message,
       rowNumber: rows.entityID ?? null,
       ruleCode: "Error 714",
       severity: "blocking",
@@ -6734,17 +6949,19 @@ const validateParameters = (pkg, acc) => {
     }
   }
 
-  const refPeriod = (params.refPeriod ?? "").trim();
+  const rawRefPeriod = Object.hasOwn(pkg.rawParameters ?? {}, "refPeriod")
+    ? pkg.rawParameters.refPeriod
+    : (params.refPeriod ?? "");
 
-  if (!refPeriod || !isValidReportingPeriodDate(refPeriod)) {
+  if (!rawRefPeriod || !isValidReportingPeriodDate(rawRefPeriod)) {
     has714Error = true;
     pushDiag(acc, {
       column: "refPeriod",
       filePath,
       guidance:
-        "Set refPeriod in reports/parameters.csv to a valid reporting period ISO 8601 calendar date (YYYY-MM-DD, year 1970–2999), e.g. 2026-12-31.",
-      message: refPeriod
-        ? `Invalid refPeriod "${refPeriod}" in parameters.csv; expected a valid reporting period ISO 8601 date YYYY-MM-DD (year 1970–2999).`
+        "Set refPeriod in reports/parameters.csv to a valid reporting period ISO 8601 calendar date (YYYY-MM-DD, year 1970–2999) without leading or trailing whitespace, e.g. 2026-12-31.",
+      message: rawRefPeriod
+        ? `Invalid refPeriod "${rawRefPeriod}" in parameters.csv; expected a valid reporting period ISO 8601 date YYYY-MM-DD (year 1970–2999) with no surrounding whitespace.`
         : "Missing required refPeriod parameter in parameters.csv.",
       rowNumber: rows.refPeriod ?? null,
       ruleCode: "Error 714",
@@ -6752,13 +6969,13 @@ const validateParameters = (pkg, acc) => {
       template: "parameters.csv",
     });
 
-    if (refPeriod && !isStrictIsoDate(refPeriod)) {
+    if (rawRefPeriod && !isStrictIsoDate(rawRefPeriod)) {
       pushDiag(acc, {
         column: "refPeriod",
         filePath,
         guidance:
-          "Replace regional date formats (DD/MM/YYYY or DD.MM.YYYY) with strict ISO 8601 YYYY-MM-DD.",
-        message: `Non-ISO date "${refPeriod}" in parameters.csv refPeriod; expected YYYY-MM-DD.`,
+          "Replace regional date formats (DD/MM/YYYY or DD.MM.YYYY) or whitespace-padded dates with strict ISO 8601 YYYY-MM-DD.",
+        message: `Non-ISO date "${rawRefPeriod}" in parameters.csv refPeriod; expected YYYY-MM-DD.`,
         rowNumber: rows.refPeriod ?? null,
         ruleCode: "Error 306",
         severity: "blocking",
@@ -6767,24 +6984,29 @@ const validateParameters = (pkg, acc) => {
     }
   }
 
-  const baseCurrency = (params.baseCurrency ?? "").trim();
-  const currencyMatch = baseCurrency.match(/^iso4217:(?<code>[A-Z]{3})$/u);
+  const rawBaseCurrency = Object.hasOwn(pkg.rawParameters ?? {}, "baseCurrency")
+    ? pkg.rawParameters.baseCurrency
+    : (params.baseCurrency ?? "");
+  const currencyMatch = rawBaseCurrency.match(/^iso4217:(?<code>[A-Z]{3})$/u);
 
   if (
     !currencyMatch?.groups?.code ||
     !ISO_CURRENCY_CODES.has(currencyMatch.groups.code)
   ) {
     has714Error = true;
-    const stripped = baseCurrency.replace(/^iso4217:/iu, "").toUpperCase();
+    const stripped = rawBaseCurrency
+      .trim()
+      .replace(/^iso4217:/iu, "")
+      .toUpperCase();
     const suggested = ISO_CURRENCY_CODES.has(stripped)
       ? `iso4217:${stripped}`
       : "iso4217:EUR";
     pushDiag(acc, {
       column: "baseCurrency",
       filePath,
-      guidance: `Set baseCurrency in reports/parameters.csv using the exact "iso4217:" prefix and ISO 4217 code (e.g. "${suggested}").`,
-      message: baseCurrency
-        ? `Invalid baseCurrency "${baseCurrency}" in parameters.csv; expected exact "iso4217:<ISO-4217>" (e.g. "iso4217:EUR").`
+      guidance: `Set baseCurrency in reports/parameters.csv using the exact "iso4217:" prefix and ISO 4217 code without surrounding whitespace (e.g. "${suggested}").`,
+      message: rawBaseCurrency
+        ? `Invalid baseCurrency "${rawBaseCurrency}" in parameters.csv; expected exact "iso4217:<ISO-4217>" (e.g. "iso4217:EUR").`
         : "Missing required baseCurrency parameter in parameters.csv.",
       rowNumber: rows.baseCurrency ?? null,
       ruleCode: "Error 714",
@@ -6794,22 +7016,48 @@ const validateParameters = (pkg, acc) => {
   }
 
   if (Object.hasOwn(params, "baseLanguage")) {
-    const baseLanguage = (params.baseLanguage ?? "").trim();
+    const rawBaseLanguage = Object.hasOwn(
+      pkg.rawParameters ?? {},
+      "baseLanguage"
+    )
+      ? pkg.rawParameters.baseLanguage
+      : (params.baseLanguage ?? "");
 
     if (
-      baseLanguage.length === 0 ||
-      baseLanguage.length > 20 ||
-      !VALID_BASE_LANGUAGE_PATTERN.test(baseLanguage)
+      rawBaseLanguage.length === 0 ||
+      rawBaseLanguage.length > 20 ||
+      !VALID_BASE_LANGUAGE_PATTERN.test(rawBaseLanguage)
     ) {
       has714Error = true;
       pushDiag(acc, {
         column: "baseLanguage",
         filePath,
         guidance:
-          'Set optional baseLanguage in reports/parameters.csv to a valid lowercase ISO 639 / BCP 47 language code (such as "en", "de", or "fr"), or omit baseLanguage to inherit the EBA 4.0 dora.json default ("en").',
-        message: `Invalid baseLanguage ${JSON.stringify(sanitizeActionParamKey(baseLanguage) || "(blank)")} in reports/parameters.csv (EBA Error 714).`,
+          'Set optional baseLanguage in reports/parameters.csv to a valid lowercase ISO 639 / BCP 47 language code (such as "en", "de", or "fr") without surrounding whitespace, or omit baseLanguage to inherit the EBA 4.0 dora.json default ("en").',
+        message: `Invalid baseLanguage ${JSON.stringify(sanitizeActionParamKey(rawBaseLanguage) || "(blank)")} in reports/parameters.csv (EBA Error 714).`,
         rowNumber: rows.baseLanguage ?? null,
         ruleCode: "Error 714",
+        severity: "blocking",
+        template: "parameters.csv",
+      });
+    }
+  }
+
+  const duplicateParams = pkg.manifest.duplicateParameters ?? [];
+  let hasDuplicateParamError = false;
+
+  if (duplicateParams.length > 0) {
+    hasDuplicateParamError = true;
+
+    for (const dup of duplicateParams) {
+      const safeKey = sanitizeActionParamKey(dup.key);
+      pushDiag(acc, {
+        column: safeKey,
+        filePath,
+        guidance: `Remove duplicate parameter row "${safeKey}" from reports/parameters.csv so each EBA 4.0 parameter appears at most once (OIM xBRL-CSV xbrlce:duplicateParameter / EBA Error 714).`,
+        message: `Duplicate parameter "${safeKey}" on row ${dup.rowNumber} in reports/parameters.csv (first defined on row ${dup.firstRowNumber}; forbidden by OIM xBRL-CSV xbrlce:duplicateParameter / EBA Error 714).`,
+        rowNumber: dup.rowNumber,
+        ruleCode: "xbrlce:duplicateParameter",
         severity: "blocking",
         template: "parameters.csv",
       });
@@ -6858,16 +7106,55 @@ const validateParameters = (pkg, acc) => {
       ? rawParams[paramKey]
       : trimmedParamValue;
     const val = String(rawVal ?? "");
+    const parsed = parseXbrlDecimalsValue(val);
 
-    if (!isValidXbrlDecimalsValue(val)) {
+    if (parsed.kind === "invalid") {
       hasDecimalsError = true;
+      const safeParamKey =
+        sanitizeActionDiagnosticToken(paramKey, 48) || "(blank)";
       pushDiag(acc, {
-        column: paramKey,
+        column: safeParamKey,
         filePath,
-        guidance: `Set "${paramKey}" in reports/parameters.csv to a plain integer (such as 0 or -3) or the exact literal "#none" without leading or trailing whitespace per OIM xBRL-CSV 1.0 Section 3.1.9 (never INF, floats like -3.0, plain "none", or blank).`,
-        message: `Invalid decimals value ${val.length === 0 ? '"(blank)"' : JSON.stringify(val)} for parameter "${paramKey}" in reports/parameters.csv (xbrlce:invalidDecimalsValue).`,
+        guidance: `Set "${safeParamKey}" in reports/parameters.csv to a canonical integer (such as 0 or -3) or the exact literal "#none" without leading or trailing whitespace per OIM xBRL-CSV 1.0 Section 3.1.9 (never INF, floats like -3.0, signed zero like -0/+0, leading zeros, plain "none", or blank).`,
+        message: `Invalid decimals value ${formatActionDecimalsDisplay(val)} for parameter "${safeParamKey}" in reports/parameters.csv (xbrlce:invalidDecimalsValue).`,
         rowNumber: rows[paramKey] ?? null,
         ruleCode: "xbrlce:invalidDecimalsValue",
+        severity: "blocking",
+        template: "parameters.csv",
+      });
+
+      continue;
+    }
+
+    if (parsed.kind !== "integer") {
+      continue;
+    }
+
+    if (paramKey === "decimalsMonetary" && parsed.isBelowMinMonetary) {
+      hasDecimalsError = true;
+      const displayVal = formatActionBoundedIntegerDisplay(parsed.raw);
+      pushDiag(acc, {
+        column: "decimalsMonetary",
+        filePath,
+        guidance:
+          'Set "decimalsMonetary" in reports/parameters.csv to a canonical integer >= -4 (such as -4, -3 for thousands, or 0 for exact units) or "#none" per EBA Filing Rule 2.18.',
+        message: `Decimals value is too low: decimalsMonetary=${displayVal} in reports/parameters.csv violates EBA Filing Rule 2.18 (minimum precision for monetary items is >= -4 or "#none").`,
+        rowNumber: rows[paramKey] ?? null,
+        ruleCode: "EBA-2.18",
+        severity: "blocking",
+        template: "parameters.csv",
+      });
+    } else if (paramKey === "decimalsInteger" && !parsed.isZero) {
+      hasDecimalsError = true;
+      const displayVal = formatActionBoundedIntegerDisplay(parsed.raw);
+      pushDiag(acc, {
+        column: "decimalsInteger",
+        filePath,
+        guidance:
+          'Set "decimalsInteger" in reports/parameters.csv to "0" or "#none" per EBA Filing Rule 2.18 / IntegerItemType.Decimals.',
+        message: `Decimal value is not equal to zero: decimalsInteger=${displayVal} in reports/parameters.csv violates EBA Filing Rule 2.18 / IntegerItemType.Decimals (integer items require 0 or "#none").`,
+        rowNumber: rows[paramKey] ?? null,
+        ruleCode: "EBA-2.18",
         severity: "blocking",
         template: "parameters.csv",
       });
@@ -6877,6 +7164,7 @@ const validateParameters = (pkg, acc) => {
   if (
     !has723Error &&
     !has714Error &&
+    !hasDuplicateParamError &&
     !hasUnreferencedParamError &&
     !hasDecimalsError
   ) {
@@ -7863,10 +8151,7 @@ const resolveCompositeKeyColumns = (code, table, rowValues, providerKeys) => {
     const uniqueColumns = [...requiredColumns];
 
     for (const extraCol of ["c0050", "c0060", "c0150", "c0160"]) {
-      if (
-        hasColumn(table, extraCol) &&
-        readCell(rowValues, [extraCol]).length > 0
-      ) {
+      if (hasColumn(table, extraCol)) {
         uniqueColumns.push(extraCol);
       }
     }
@@ -8496,6 +8781,13 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
           "Populate B_07.01.c0080 (existence of an exit plan) with eba_BT:x28 (Yes) or eba_BT:x29 (No) (EBA rule v8886_m).",
         label: "existence of an exit plan",
         ruleCode: "v8886_m",
+      },
+      {
+        column: "c0090",
+        guidance:
+          "Populate B_07.01.c0090 (reintegration possibility of the ICT service) with an exact EBA 4.0 code: eba_ZZ:x798 (Easy), eba_ZZ:x966 (Difficult), eba_ZZ:x967 (Highly complex), or eba_ZZ:x0 (Not applicable) (EBA rule v8887_m).",
+        label: "reintegration possibility",
+        ruleCode: "v8887_m",
       },
       {
         column: "c0100",
@@ -9890,11 +10182,12 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
 
   const findings = [];
   const checkedComposite = new Set();
+  const seenUnavailableLeis = new Set();
 
   for (const item of extractedLeis) {
     const record = gleifRecordsByLei.get(item.lei);
 
-    if (!record || record.source === "error") {
+    if (!record) {
       continue;
     }
 
@@ -9921,6 +10214,25 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
     });
 
     findings.push(drift);
+
+    if (drift.lookupFailed) {
+      if (!seenUnavailableLeis.has(item.lei)) {
+        seenUnavailableLeis.add(item.lei);
+        pushDiag(acc, {
+          column: leiColumn,
+          filePath: item.filePath,
+          guidance:
+            "Retry live GLEIF reconciliation when api.gleif.org is reachable or within your daily batch quota; do not treat an API timeout or rate limit as a confirmed LEI mismatch.",
+          message: `Live GLEIF lookup unavailable for LEI "${item.lei}" (${record.statusError ?? record.registrationStatus ?? "network/API error"}); legal name and status could not be verified.`,
+          rowNumber: item.rowNumber,
+          ruleCode: "GLEIF-LOOKUP-UNAVAILABLE",
+          severity: "warning",
+          template: item.template,
+        });
+      }
+
+      continue;
+    }
 
     if (drift.statusIssue) {
       pushDiag(acc, {

@@ -1,4 +1,5 @@
 import { ISO_COUNTRY_CODES } from "./constants.mjs";
+import { isValidLeiChecksum, isValidLeiSyntax } from "./lei.mjs";
 
 const CBI_INNER_DIR_MISMATCH_VERBATIM =
   "Validation STOPPED: The inner directory of the OIM-CSV file should be the same as the Filename (minus the .zip)";
@@ -9,12 +10,13 @@ const EBA_ZIP_TEMPLATE_LABEL =
 const CBI_ZIP_TEMPLATE_LABEL = "CCCCCC_YYYYMMDD_DORAREG.zip";
 
 const EBA_ZIP_STEM_PATTERN =
-  /^(?<lei>[A-Z0-9]{20})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})_DORA010100_DORA_(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
+  /^(?<lei>[A-Z0-9]{18}[0-9]{2})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})_DORA010100_DORA_(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
 
 const CBI_ZIP_STEM_PATTERN =
   /^(?<cCode>[A-Z0-9]{6})_(?<refDateCompact>\d{8})_DORAREG$/u;
 
-const UNDERSCORE_SCOPE_TYPO_PATTERN = /^[A-Z0-9]{20}_(?:IND|CON)(?:_|$)/iu;
+const UNDERSCORE_SCOPE_TYPO_PATTERN =
+  /^[A-Z0-9]{18}[0-9]{2}_(?:IND|CON)(?:_|$)/iu;
 
 const TIMESTAMP_17_PATTERN =
   /^(?<year>\d{4})(?<month>\d{2})(?<day>\d{2})(?<hour>\d{2})(?<minute>\d{2})(?<second>\d{2})(?<ms>\d{3})$/u;
@@ -29,7 +31,7 @@ const EBA_DORA_SEGMENT_PATTERN =
   /^(?<prefix>.+?)_DORA010100_DORA_(?<suffix>.*)$/u;
 
 const EBA_PREFIX_PATTERN =
-  /^(?<lei>[A-Z0-9]{20})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})$/u;
+  /^(?<lei>[A-Z0-9]{18}[0-9]{2})\.(?<scope>IND|CON)_(?<country>[A-Z]{2})$/u;
 
 const EBA_SUFFIX_PATTERN =
   /^(?<refDate>\d{4}-\d{2}-\d{2})_(?<timestamp>\d{17})$/u;
@@ -160,13 +162,25 @@ const diagnoseInvalidEbaZipStem = (displayName, stem) => {
       issues.push(
         'has an invalid "{20-char-LEI}.{IND|CON}_{CC}" prefix (expected 20 uppercase alphanumeric LEI characters, dot .IND or .CON, and a 2-letter uppercase ISO country code)'
       );
-    } else if (
-      prefixMatch.groups.country &&
-      !ISO_COUNTRY_CODES.has(prefixMatch.groups.country)
-    ) {
-      issues.push(
-        `contains unrecognized 2-letter ISO country code "${prefixMatch.groups.country}"`
-      );
+    } else {
+      if (
+        prefixMatch.groups.lei &&
+        (!isValidLeiSyntax(prefixMatch.groups.lei) ||
+          !isValidLeiChecksum(prefixMatch.groups.lei))
+      ) {
+        issues.push(
+          `contains invalid ISO 17442 LEI "${prefixMatch.groups.lei}" (must end with ISO 7064 check digits 02–98 and satisfy Mod-97-10)`
+        );
+      }
+
+      if (
+        prefixMatch.groups.country &&
+        !ISO_COUNTRY_CODES.has(prefixMatch.groups.country)
+      ) {
+        issues.push(
+          `contains unrecognized 2-letter ISO country code "${prefixMatch.groups.country}"`
+        );
+      }
     }
   }
 
@@ -225,9 +239,12 @@ export const validateNcaZipFileName = (archiveName) => {
   const ebaMatch = stem.match(EBA_ZIP_STEM_PATTERN);
 
   if (ebaMatch?.groups) {
-    const { country, refDate, timestamp } = ebaMatch.groups;
+    const { country, lei, refDate, timestamp } = ebaMatch.groups;
 
     if (
+      lei &&
+      isValidLeiSyntax(lei) &&
+      isValidLeiChecksum(lei) &&
       country &&
       ISO_COUNTRY_CODES.has(country) &&
       refDate &&
