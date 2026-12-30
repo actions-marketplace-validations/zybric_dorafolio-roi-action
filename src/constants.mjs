@@ -1,11 +1,28 @@
 export const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-export const ACTION_VERSION = "1.2.1";
+export const ACTION_VERSION = "1.2.2";
 
 export const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 export const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
 export const GLEIF_API_BASE_URL = "https://api.gleif.org/api/v1/lei-records";
 
+export const CSSF_MAX_ZIP_BYTES = 20 * 1024 * 1024;
 export const MAX_ARCHIVE_BYTES = 25 * 1024 * 1024;
+
+export const EBA_DEACTIVATED_MARCH_2025_RULE_SET = new Set([
+  "e23681_e",
+  "v8816_m",
+  "v8817_m",
+  "v8818_m",
+  "v8821_m",
+  "v8823_m",
+  "v8824_m",
+  "v8887_m",
+  "v8893_m",
+  "v8894_m",
+  "v8895_m",
+  "v8896_m",
+  "v8897_m",
+]);
 export const MAX_ARCHIVE_ENTRIES = 250;
 export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 15 * 1024 * 1024;

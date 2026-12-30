@@ -1030,7 +1030,12 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
 
 export const parsePackageFromEntries = (
   entries,
-  { packageName, sourceKind, targetRelativePath = packageName }
+  {
+    archiveByteLength,
+    packageName,
+    sourceKind,
+    targetRelativePath = packageName,
+  }
 ) => {
   const state = {
     attachmentIssues: [],
@@ -1113,6 +1118,7 @@ export const parsePackageFromEntries = (
     filenameIssues: state.filenameIssues,
     filingIndicators: state.filingIndicators,
     manifest: {
+      ...(typeof archiveByteLength === "number" ? { archiveByteLength } : {}),
       archiveName: packageName,
       ...(state.attachmentIssues.length > 0
         ? { attachmentIssues: state.attachmentIssues }
@@ -1174,6 +1180,7 @@ export const parseZipPackageBytes = (
   const entries = readZipEntries(bytes);
 
   return parsePackageFromEntries(entries, {
+    archiveByteLength: bytes.byteLength,
     packageName: path.basename(archiveName),
     sourceKind: "zip",
     targetRelativePath: targetRelativePath ?? path.basename(archiveName),

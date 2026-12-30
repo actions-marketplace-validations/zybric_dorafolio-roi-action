@@ -10,13 +10,30 @@ import { inflateRawSync } from "node:zlib";
 // --- constants.mjs ---
 
 const ACTION_NAME = "DoraFolio EBA DORA RoI Validator";
-const ACTION_VERSION = "1.2.1";
+const ACTION_VERSION = "1.2.2";
 
 const DORAFOLIO_VALIDATOR_URL = "https://dorafolio.zybric.com/validator";
 const DORAFOLIO_PRICING_URL = "https://dorafolio.zybric.com/pricing";
 const GLEIF_API_BASE_URL = "https://api.gleif.org/api/v1/lei-records";
 
+const CSSF_MAX_ZIP_BYTES = 20 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 25 * 1024 * 1024;
+
+const EBA_DEACTIVATED_MARCH_2025_RULE_SET = new Set([
+  "e23681_e",
+  "v8816_m",
+  "v8817_m",
+  "v8818_m",
+  "v8821_m",
+  "v8823_m",
+  "v8824_m",
+  "v8887_m",
+  "v8893_m",
+  "v8894_m",
+  "v8895_m",
+  "v8896_m",
+  "v8897_m",
+]);
 const MAX_ARCHIVE_ENTRIES = 250;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 15 * 1024 * 1024;
@@ -677,10 +694,15 @@ const parseBooleanInput = (raw, defaultValue) => {
   );
 };
 
+const stripDiagnosticControlChars = (value) =>
+  String(value ?? "")
+    .replaceAll(/[\r\n\t]+/gu, " ")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, "");
+
 const escapeMarkdownCell = (value) =>
   String(value ?? "")
     .replaceAll(/\r?\n/gu, " ")
-    .replaceAll(/[\u0000-\u001F\u007F]/gu, "")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, "")
     .replaceAll("\\", "\\\\")
     .replaceAll("|", "\\|")
     .replaceAll("`", "\\`")
@@ -3288,7 +3310,12 @@ const ingestEntry = (entry, state, sourceKind, topDirIndex) => {
 
 const parsePackageFromEntries = (
   entries,
-  { packageName, sourceKind, targetRelativePath = packageName }
+  {
+    archiveByteLength,
+    packageName,
+    sourceKind,
+    targetRelativePath = packageName,
+  }
 ) => {
   const state = {
     attachmentIssues: [],
@@ -3371,6 +3398,7 @@ const parsePackageFromEntries = (
     filenameIssues: state.filenameIssues,
     filingIndicators: state.filingIndicators,
     manifest: {
+      ...(typeof archiveByteLength === "number" ? { archiveByteLength } : {}),
       archiveName: packageName,
       ...(state.attachmentIssues.length > 0
         ? { attachmentIssues: state.attachmentIssues }
@@ -3432,6 +3460,7 @@ const parseZipPackageBytes = (
   const entries = readZipEntries(bytes);
 
   return parsePackageFromEntries(entries, {
+    archiveByteLength: bytes.byteLength,
     packageName: path.basename(archiveName),
     sourceKind: "zip",
     targetRelativePath: targetRelativePath ?? path.basename(archiveName),
@@ -5780,16 +5809,24 @@ const isLeiIdType = (rawType) => {
 };
 
 const pushDiag = (acc, item) => {
+  const safeRuleCode = stripDiagnosticControlChars(item.ruleCode);
+  const safeTemplate = stripDiagnosticControlChars(item.template);
+  const severity = EBA_DEACTIVATED_MARCH_2025_RULE_SET.has(safeRuleCode)
+    ? "info"
+    : item.severity;
+
   acc.diagnostics.push({
-    column: item.column ?? null,
-    filePath: item.filePath ?? null,
-    guidance: item.guidance,
-    id: `${item.ruleCode}-${item.template}-${item.rowNumber ?? 0}-${acc.diagnostics.length + 1}`,
-    message: item.message,
+    column:
+      item.column == null ? null : stripDiagnosticControlChars(item.column),
+    filePath:
+      item.filePath == null ? null : stripDiagnosticControlChars(item.filePath),
+    guidance: stripDiagnosticControlChars(item.guidance),
+    id: `${safeRuleCode}-${safeTemplate}-${item.rowNumber ?? 0}-${acc.diagnostics.length + 1}`,
+    message: stripDiagnosticControlChars(item.message),
     rowNumber: item.rowNumber ?? null,
-    ruleCode: item.ruleCode,
-    severity: item.severity,
-    template: item.template,
+    ruleCode: safeRuleCode,
+    severity,
+    template: safeTemplate,
   });
 };
 
@@ -6126,6 +6163,24 @@ const validatePackageStructure = (pkg, acc) => {
   const { manifest } = pkg;
   let has103Error = false;
 
+  if (
+    manifest.sourceKind === "zip" &&
+    typeof manifest.archiveByteLength === "number" &&
+    manifest.archiveByteLength > CSSF_MAX_ZIP_BYTES
+  ) {
+    const sizeMb = (manifest.archiveByteLength / (1024 * 1024)).toFixed(2);
+    pushDiag(acc, {
+      column: "ZIP Size",
+      filePath: manifest.archiveName ?? "package.zip",
+      guidance:
+        "Keep the compressed .zip package at or below 20 MB for CSSF eDesk upload (CSSF ICTO004). Remove unnecessary attachments or contact the CSSF eDesk helpdesk if a larger register is unavoidable.",
+      message: `Compressed ZIP archive size is ${sizeMb} MB, exceeding the CSSF eDesk 20 MB upload limit (CSSF ICTO004).`,
+      ruleCode: "ICTO004",
+      severity: "warning",
+      template: "Package Root",
+    });
+  }
+
   if (!manifest.hasReportPackageJson || !manifest.reportPackageJsonValid) {
     has103Error = true;
     pushDiag(acc, {
@@ -6302,12 +6357,12 @@ const validateEncodingAndDelimiters = (pkg, acc) => {
       pushDiag(acc, {
         column: "UTF-8 Encoding",
         filePath: issue.filePath,
-        guidance: `Convert "${issue.filePath}" to valid UTF-8 encoding and remove any corrupted/replacement (U+FFFD) characters.`,
+        guidance: `Convert "${issue.filePath}" strictly to valid UTF-8 encoding (without BOM) and remove any invalid byte sequences (e.g. Latin-1 / Windows-1252) or corrupted replacement (U+FFFD) characters (EBA Technical Check Error 306).`,
         message: issue.invalidUtf8
-          ? `Invalid UTF-8 byte sequence detected in "${issue.filePath}".`
-          : `Unicode replacement character (U+FFFD) detected in "${issue.filePath}", indicating a corrupted character encoding.`,
+          ? `Invalid UTF-8 byte sequence detected in "${issue.filePath}" (EBA Error 306: XBRL instance documents must use UTF-8 encoding).`
+          : `Unicode replacement character (U+FFFD) detected in "${issue.filePath}", indicating a corrupted non-UTF-8 encoding (EBA Error 306).`,
         rowNumber: 1,
-        ruleCode: "Error 809",
+        ruleCode: "Error 306",
         severity: "blocking",
         template: issue.filePath,
       });
@@ -6954,6 +7009,8 @@ const validateParameters = (pkg, acc) => {
     : (params.refPeriod ?? "");
 
   if (!rawRefPeriod || !isValidReportingPeriodDate(rawRefPeriod)) {
+    const safeRefPeriod = sanitizeActionDiagnosticToken(rawRefPeriod);
+
     has714Error = true;
     pushDiag(acc, {
       column: "refPeriod",
@@ -6961,7 +7018,7 @@ const validateParameters = (pkg, acc) => {
       guidance:
         "Set refPeriod in reports/parameters.csv to a valid reporting period ISO 8601 calendar date (YYYY-MM-DD, year 1970–2999) without leading or trailing whitespace, e.g. 2026-12-31.",
       message: rawRefPeriod
-        ? `Invalid refPeriod "${rawRefPeriod}" in parameters.csv; expected a valid reporting period ISO 8601 date YYYY-MM-DD (year 1970–2999) with no surrounding whitespace.`
+        ? `Invalid refPeriod "${safeRefPeriod}" in parameters.csv; expected a valid reporting period ISO 8601 date YYYY-MM-DD (year 1970–2999) with no surrounding whitespace.`
         : "Missing required refPeriod parameter in parameters.csv.",
       rowNumber: rows.refPeriod ?? null,
       ruleCode: "Error 714",
@@ -6969,15 +7026,15 @@ const validateParameters = (pkg, acc) => {
       template: "parameters.csv",
     });
 
-    if (rawRefPeriod && !isStrictIsoDate(rawRefPeriod)) {
+    if (rawRefPeriod) {
       pushDiag(acc, {
         column: "refPeriod",
         filePath,
         guidance:
-          "Replace regional date formats (DD/MM/YYYY or DD.MM.YYYY) or whitespace-padded dates with strict ISO 8601 YYYY-MM-DD.",
-        message: `Non-ISO date "${rawRefPeriod}" in parameters.csv refPeriod; expected YYYY-MM-DD.`,
+          "Format refPeriod in reports/parameters.csv strictly as a valid ISO 8601 calendar date YYYY-MM-DD (year 1970–2999) with no surrounding whitespace (EBA DPM Technical Check Error 320).",
+        message: `Invalid reference date "${safeRefPeriod}" in parameters.csv refPeriod; reference date inside an instance must be a valid YYYY-MM-DD calendar date (EBA Error 320).`,
         rowNumber: rows.refPeriod ?? null,
-        ruleCode: "Error 306",
+        ruleCode: "Error 320",
         severity: "blocking",
         template: "parameters.csv",
       });
@@ -7470,20 +7527,6 @@ const validateDatesNumbersAndEnums = (pkg, acc) => {
             col === "c0080" &&
             isIndefiniteContractDateToken(val);
 
-          pushDiag(acc, {
-            column: col,
-            filePath: table.filePath,
-            guidance: isIndefiniteB0202EndDate
-              ? `Replace "${val}" in B_02.02.c0080 with the official ITS (EU) 2024/2956 indefinite-contract sentinel date "${DORA_INDEFINITE_SENTINEL_DATE}".`
-              : `Format dates in ${spec.template}.${col} as strict ISO 8601 YYYY-MM-DD (never DD/MM/YYYY or DD.MM.YYYY; use "${DORA_INDEFINITE_SENTINEL_DATE}" where ITS (EU) 2024/2956 specifies a sentinel date).`,
-            message: isIndefiniteB0202EndDate
-              ? `Indefinite/open-ended contract text "${val}" in B_02.02.c0080: ITS (EU) 2024/2956 requires sentinel ISO 8601 date "${DORA_INDEFINITE_SENTINEL_DATE}".`
-              : `Invalid non-ISO date "${val}" in ${spec.template}.${col}; expected YYYY-MM-DD.`,
-            rowNumber: row.rowNumber,
-            ruleCode: "Error 306",
-            severity: "blocking",
-            template: spec.template,
-          });
           pushDiag(acc, {
             column: col,
             filePath: table.filePath,
@@ -8590,7 +8633,7 @@ const validateForeignKeys = (pkg, acc) => {
 const validateConditionalAndSupplyChainRules = (pkg, acc) => {
   let hasConditionalError = false;
 
-  // v8855_m: B_05.01.c0110 Ultimate Parent MUST have its own standalone master row in B_05.01.c0010
+  // Error 807: B_05.01.c0110 Ultimate Parent MUST have its own standalone master row in B_05.01.c0010 (CSSF EBA.807)
   const b0501 = pkg.tables["B_05.01"];
 
   if (b0501 && b0501.rows.length > 0) {
@@ -8603,14 +8646,17 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
         ultimateParentId.length > 0 &&
         !providerMasterKeys.has(ultimateParentId.toUpperCase())
       ) {
+        const safeUltimateParentId =
+          sanitizeActionDiagnosticToken(ultimateParentId);
+
         hasConditionalError = true;
         pushDiag(acc, {
           column: "c0110",
           filePath: b0501.filePath,
-          guidance: `Add a standalone master row for Ultimate Parent Undertaking "${ultimateParentId}" in reports/b_05.01.csv (c0010) to satisfy EBA rule v8855_m.`,
-          message: `Ultimate Parent Undertaking "${ultimateParentId}" referenced in B_05.01.c0110 (row ${row.rowNumber}) does not have its own standalone master row in B_05.01.c0010.`,
+          guidance: `Add a standalone master row for Ultimate Parent Undertaking "${safeUltimateParentId}" in reports/b_05.01.csv (c0010) to satisfy EBA Error 807 (CSSF EBA.807 foreign-key constraint).`,
+          message: `Ultimate Parent Undertaking "${safeUltimateParentId}" referenced in B_05.01.c0110 (row ${row.rowNumber}) does not have its own standalone master row in B_05.01.c0010 (EBA Error 807: parent B_05.01 c0010 missing key-foreign).`,
           rowNumber: row.rowNumber,
-          ruleCode: "v8855_m",
+          ruleCode: "Error 807",
           severity: "blocking",
           template: "B_05.01",
         });
@@ -8785,7 +8831,7 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
       {
         column: "c0090",
         guidance:
-          "Populate B_07.01.c0090 (reintegration possibility of the ICT service) with an exact EBA 4.0 code: eba_ZZ:x798 (Easy), eba_ZZ:x966 (Difficult), eba_ZZ:x967 (Highly complex), or eba_ZZ:x0 (Not applicable) (EBA rule v8887_m).",
+          "Informational advisory only (EBA Status: Deactivated Mar 2025): EBA officially deactivated v8887_m in March 2025, so a blank B_07.01.c0090 will not reject your submission. If you choose to populate reintegration possibility, use eba_ZZ:x798 (Easy), eba_ZZ:x966 (Difficult), eba_ZZ:x967 (Highly complex), or eba_ZZ:x0 (Not applicable).",
         label: "reintegration possibility",
         ruleCode: "v8887_m",
       },
@@ -8836,6 +8882,20 @@ const validateConditionalAndSupplyChainRules = (pkg, acc) => {
         const value = readCell(row.values, [spec.column]);
 
         if (value.length === 0) {
+          if (spec.ruleCode === "v8887_m") {
+            pushDiag(acc, {
+              column: spec.column,
+              filePath: b0701.filePath,
+              guidance: spec.guidance,
+              message: `Advisory (${spec.ruleCode} · EBA Status: Deactivated Mar 2025): B_07.01 ${spec.column} (${spec.label}) is blank on row ${row.rowNumber}. Non-blocking notice only.`,
+              rowNumber: row.rowNumber,
+              ruleCode: spec.ruleCode,
+              severity: "info",
+              template: "B_07.01",
+            });
+            continue;
+          }
+
           hasConditionalError = true;
           pushDiag(acc, {
             column: spec.column,
@@ -9959,13 +10019,13 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
       leiCol: "c0060",
       nameCol: "c0020",
       optional: true,
-      ruleCode: "VR_12",
+      ruleCode: "VR_23",
       template: "B_01.02",
     },
     {
       leiCol: "c0020",
       optional: true,
-      ruleCode: "VR_23",
+      ruleCode: "v8892_m",
       template: "B_01.03",
     },
     {
@@ -9981,7 +10041,7 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
       leiCol: "c0110",
       nameCol: "c0050",
       optional: true,
-      ruleCode: "VR_77",
+      ruleCode: "VR_71",
       template: "B_05.01",
       typeCol: "c0120",
     },
@@ -10111,6 +10171,96 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
     }
   }
 
+  if (b0501 && b0501.rows.length > 0) {
+    for (const row of b0501.rows) {
+      const rawAdditionalId = readRawCell(row, ["c0030"]);
+      const trimmedId = rawAdditionalId.trim();
+
+      if (trimmedId.length === 0) {
+        continue;
+      }
+
+      const rawAdditionalType = readCell(row.values, ["c0040"]);
+      const strippedType = rawAdditionalType
+        .trim()
+        .replace(/^eba_qCO:/iu, "")
+        .toUpperCase();
+      const isExplicitLei =
+        rawAdditionalType.trim().length > 0 &&
+        (strippedType === "LEI" ||
+          strippedType === "QX2000" ||
+          strippedType === "X2000" ||
+          rawAdditionalType.trim().toUpperCase().includes("LEI"));
+      const isAdditionalEuid =
+        strippedType === "EUID" ||
+        strippedType === "QX2002" ||
+        strippedType === "X2002" ||
+        rawAdditionalType.trim().toUpperCase().includes("EUID");
+
+      if (isExplicitLei) {
+        if (
+          !isValidLeiSyntax(rawAdditionalId) ||
+          !isValidLeiChecksum(rawAdditionalId)
+        ) {
+          hasLeiError = true;
+          pushDiag(acc, {
+            column: "c0030",
+            filePath: b0501.filePath,
+            guidance:
+              "Enter a valid 20-character uppercase ISO 17442 LEI satisfying Mod-97-10 check digits in B_05.01.c0030 when c0040 declares LEI (eba_qCO:qx2000) (EBA VR_77).",
+            message: `Additional provider LEI "${sanitizeActionDiagnosticToken(rawAdditionalId)}" in B_05.01.c0030 (row ${row.rowNumber}) failed ISO 17442 format or Mod-97-10 checksum verification (EBA VR_77).`,
+            rowNumber: row.rowNumber,
+            ruleCode: "VR_77",
+            severity: "blocking",
+            template: "B_05.01",
+          });
+          continue;
+        }
+
+        extracted.push({
+          column: "c0030",
+          country: null,
+          filePath: b0501.filePath,
+          legalName: null,
+          lei: rawAdditionalId,
+          rowNumber: row.rowNumber,
+          ruleCode: "VR_77",
+          template: "B_05.01",
+        });
+        continue;
+      }
+
+      if (isAdditionalEuid) {
+        const country = stripCountryPrefix(readCell(row.values, ["c0080"]));
+        const euidPrefix = trimmedId.slice(0, 2);
+        const expectedPrefix = country === "GR" ? "EL" : country;
+
+        if (
+          !isValidBrisEuid(trimmedId) ||
+          rawAdditionalId !== trimmedId ||
+          (country.length > 0 &&
+            EEA_COUNTRY_CODES.has(country) &&
+            euidPrefix !== country &&
+            euidPrefix !== expectedPrefix)
+        ) {
+          const safeCountry = sanitizeActionDiagnosticToken(country);
+
+          hasLeiError = true;
+          pushDiag(acc, {
+            column: "c0030",
+            filePath: b0501.filePath,
+            guidance: `Provide a valid EEA BRIS EUID (<EEA-CC><Register>.<Number>, e.g. DEK1101R.HRB123456) in B_05.01.c0030 matching headquarters country ${safeCountry || "c0080"} when c0040 declares EUID (eba_qCO:qx2002) (EBA VR_78).`,
+            message: `Additional provider EUID "${sanitizeActionDiagnosticToken(rawAdditionalId)}" in B_05.01.c0030 (row ${row.rowNumber}) failed BRIS EUID validation when c0040 is "${sanitizeActionDiagnosticToken(rawAdditionalType)}" (EBA VR_78).`,
+            rowNumber: row.rowNumber,
+            ruleCode: "VR_78",
+            severity: "blocking",
+            template: "B_05.01",
+          });
+        }
+      }
+    }
+  }
+
   const b0502 = pkg.tables["B_05.02"];
 
   if (b0502 && b0502.rows.length > 0) {
@@ -10144,10 +10294,10 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
           pushDiag(acc, {
             column: idCol,
             filePath: b0502.filePath,
-            guidance: `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in B_05.02.${idCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID) in ${typeCol} (EBA VR_77).`,
-            message: `Invalid LEI "${rawId}" in B_05.02.${idCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA VR_77).`,
+            guidance: `Provide a valid 20-character uppercase ISO 17442 LEI passing Mod-97-10 check digits in B_05.02.${idCol} with no leading/trailing whitespace, or declare an alternative code type (e.g. EUID) in ${typeCol} (EBA VR_71).`,
+            message: `Invalid LEI "${rawId}" in B_05.02.${idCol} (row ${row.rowNumber}): fails strict uppercase ISO 17442 format or Mod-97-10 checksum verification (EBA VR_71).`,
             rowNumber: row.rowNumber,
-            ruleCode: "VR_77",
+            ruleCode: "VR_71",
             severity: "blocking",
             template: "B_05.02",
           });
@@ -10161,7 +10311,7 @@ const validateAndExtractLeis = (pkg, paramLei, acc) => {
           legalName: null,
           lei: rawId,
           rowNumber: row.rowNumber,
-          ruleCode: "VR_77",
+          ruleCode: "VR_71",
           template: "B_05.02",
         });
       }
@@ -10264,16 +10414,36 @@ const reconcileGleif = (extractedLeis, gleifRecordsByLei, acc) => {
     }
 
     if (record.found && !drift.countryMatch) {
-      pushDiag(acc, {
-        column: item.template === "B_05.01" ? "c0080" : "c0030",
-        filePath: item.filePath,
-        guidance: `Update country code to match GLEIF jurisdiction "eba_GA:${record.country ?? ""}".`,
-        message: `Country code mismatch vs. GLEIF for ${item.lei}: reported "${item.country ?? ""}" differs from "${record.country ?? ""}" (EBA ${ruleCode}).`,
-        rowNumber: item.rowNumber,
-        ruleCode,
-        severity: "blocking",
-        template: item.template,
-      });
+      const safeReportedCountry = sanitizeActionDiagnosticToken(
+        item.country ?? ""
+      );
+      const safeRecordCountry = sanitizeActionDiagnosticToken(
+        record.country ?? ""
+      );
+
+      if (item.template === "B_01.02") {
+        pushDiag(acc, {
+          column: "c0030",
+          filePath: item.filePath,
+          guidance: `Update B_01.02.c0030 country code to match GLEIF jurisdiction "eba_GA:${safeRecordCountry}" (EBA VR_16).`,
+          message: `Country code mismatch vs. GLEIF for ${item.lei}: reported "${safeReportedCountry}" differs from "${safeRecordCountry}" (EBA VR_16).`,
+          rowNumber: item.rowNumber,
+          ruleCode: "VR_16",
+          severity: "blocking",
+          template: item.template,
+        });
+      } else {
+        pushDiag(acc, {
+          column: item.template === "B_05.01" ? "c0080" : "c0030",
+          filePath: item.filePath,
+          guidance: `Update country code to match GLEIF jurisdiction "eba_GA:${safeRecordCountry}".`,
+          message: `Country code mismatch vs. GLEIF for ${item.lei}: reported "${safeReportedCountry}" differs from "${safeRecordCountry}" (EBA ${ruleCode}).`,
+          rowNumber: item.rowNumber,
+          ruleCode,
+          severity: "blocking",
+          template: item.template,
+        });
+      }
     }
 
     if (record.found && drift.expiresWithin30Days && !drift.statusIssue) {
@@ -10717,6 +10887,692 @@ const validateClosedDomainEnums = (pkg, acc) => {
   }
 };
 
+const EBA_DPM_LEI_FORMAT_PATTERN = /^[A-Z0-9]{18}[0-9]{2}$/u;
+const EBA_STRICT_SIGNED_NUMERIC_PATTERN = /^[+-]?\d+(?:\.\d+)?$/u;
+
+const isStrictNonNegativeDecimal = (raw) => {
+  const trimmed = String(raw ?? "").trim();
+
+  if (!EBA_STRICT_SIGNED_NUMERIC_PATTERN.test(trimmed)) {
+    return false;
+  }
+
+  const numeric = Number(trimmed);
+
+  return Number.isFinite(numeric) && numeric >= 0;
+};
+
+const B0101_V88XX_SPECS = [
+  {
+    column: "c0030",
+    guidance:
+      "Populate B_01.01.c0030 (country of the reporting entity) with an exact EBA country code (e.g. eba_GA:LU) (EBA rule v8873_m).",
+    label: "country of the entity",
+    ruleCode: "v8873_m",
+    triggerColumns: ["c0020", "c0040", "c0050", "c0060"],
+  },
+  {
+    column: "c0040",
+    guidance:
+      "Populate B_01.01.c0040 (type of financial entity) with an exact EBA eba_CT:* code (EBA rule v8874_m).",
+    label: "type of entity",
+    ruleCode: "v8874_m",
+    triggerColumns: ["c0020", "c0030", "c0050", "c0060"],
+  },
+  {
+    column: "c0050",
+    guidance:
+      "Populate B_01.01.c0050 (competent authority) on the reporting entity row (EBA rule v8875_m).",
+    label: "competent authority",
+    ruleCode: "v8875_m",
+    triggerColumns: ["c0020", "c0030", "c0040", "c0060"],
+  },
+  {
+    column: "c0060",
+    guidance:
+      "Populate B_01.01.c0060 (date of reporting) in strict ISO 8601 YYYY-MM-DD format (EBA rule v8876_m).",
+    label: "date of reporting",
+    ruleCode: "v8876_m",
+    triggerColumns: ["c0020", "c0030", "c0040", "c0050"],
+  },
+];
+
+const B0102_ALL_FACT_COLS = [
+  "c0020",
+  "c0030",
+  "c0040",
+  "c0050",
+  "c0060",
+  "c0070",
+  "c0080",
+  "c0090",
+  "c0100",
+  "c0110",
+];
+
+const B0102_V88XX_SPECS = [
+  {
+    column: "c0020",
+    guidance:
+      "Populate B_01.02.c0020 (legal name of the entity within scope) (EBA rule v8858_m).",
+    label: "name of the entity",
+    ruleCode: "v8858_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0020"),
+  },
+  {
+    column: "c0030",
+    guidance:
+      "Populate B_01.02.c0030 (country of the entity) with an exact eba_GA:<ISO2> code (EBA rule v8859_m).",
+    label: "country of the entity",
+    ruleCode: "v8859_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0030"),
+  },
+  {
+    column: "c0040",
+    guidance:
+      "Populate B_01.02.c0040 (type of financial entity) with an exact eba_CT:* code (EBA rule v8860_m).",
+    label: "type of entity",
+    ruleCode: "v8860_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0040"),
+  },
+  {
+    column: "c0050",
+    guidance:
+      "Populate B_01.02.c0050 (hierarchy within the group) with one of the 5 allowed eba_RP:* codes (EBA rule v8861_m).",
+    label: "hierarchy of the entity within the group",
+    ruleCode: "v8861_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0050"),
+  },
+  {
+    column: "c0060",
+    guidance:
+      "Populate B_01.02.c0060 with the 20-character LEI of the direct parent undertaking for group subsidiaries/non-ultimate parents (EBA rule v8862_m).",
+    label: "LEI of the direct parent undertaking",
+    ruleCode: "v8862_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0060"),
+  },
+  {
+    column: "c0070",
+    guidance:
+      "Populate B_01.02.c0070 (date of last update) in ISO 8601 YYYY-MM-DD format (EBA rule v8863_m).",
+    label: "date of last update",
+    ruleCode: "v8863_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0070"),
+  },
+  {
+    column: "c0080",
+    guidance:
+      "Populate B_01.02.c0080 (date of integration in the RoI) in ISO 8601 YYYY-MM-DD format (EBA rule v8864_m).",
+    label: "date of integration in the RoI",
+    ruleCode: "v8864_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0080"),
+  },
+  {
+    column: "c0090",
+    guidance:
+      "Populate B_01.02.c0090 (date of deletion in the RoI) with ISO 8601 YYYY-MM-DD, or sentinel 9999-12-31 for active entities not deleted from the RoI (EBA rule v8865_m).",
+    label: "date of deletion in the RoI",
+    ruleCode: "v8865_m",
+    triggerColumns: B0102_ALL_FACT_COLS.filter((c) => c !== "c0090"),
+  },
+];
+
+const B0201_V88XX_SPECS = [
+  {
+    column: "c0050",
+    guidance:
+      "Populate B_02.01.c0050 (annual expense or estimated cost) with a plain non-negative number (EBA rule v8866_m).",
+    label: "annual expense or estimated cost",
+    ruleCode: "v8866_m",
+    triggerColumns: ["c0020", "c0030", "c0040"],
+  },
+  {
+    column: "c0040",
+    guidance:
+      "Populate B_02.01.c0040 (currency of annual expense) with an exact eba_CU:<ISO3> code (EBA rule v8867_m).",
+    label: "currency of annual expense",
+    ruleCode: "v8867_m",
+    triggerColumns: ["c0020", "c0030", "c0050"],
+  },
+  {
+    column: "c0020",
+    guidance:
+      "Populate B_02.01.c0020 (type of contractual arrangement) with eba_CO:x1, eba_CO:x2, or eba_CO:x3 (EBA rule v8868_m).",
+    label: "type of contractual arrangement",
+    ruleCode: "v8868_m",
+    triggerColumns: ["c0030", "c0040", "c0050"],
+  },
+];
+
+const B0202_TRIGGER_POOL = [
+  "c0040",
+  "c0070",
+  "c0080",
+  "c0090",
+  "c0100",
+  "c0110",
+  "c0120",
+  "c0140",
+  "c0170",
+  "c0180",
+];
+
+const B0202_V88XX_SPECS = [
+  {
+    column: "c0040",
+    guidance:
+      "Populate B_02.02.c0040 (type of code to identify the ICT third-party service provider, e.g. eba_qCO:qx2000) (EBA rule v8869_m).",
+    label: "type of code to identify ICT provider",
+    ruleCode: "v8869_m",
+    triggerColumns: B0202_TRIGGER_POOL.filter((c) => c !== "c0040"),
+  },
+  {
+    column: "c0070",
+    guidance:
+      "Populate B_02.02.c0070 (start date of contractual arrangement) in ISO 8601 YYYY-MM-DD format (EBA rule v8870_m).",
+    label: "start date of contractual arrangement",
+    ruleCode: "v8870_m",
+    triggerColumns: B0202_TRIGGER_POOL.filter((c) => c !== "c0070"),
+  },
+  {
+    column: "c0080",
+    guidance:
+      "Populate B_02.02.c0080 (end date of contractual arrangement) in ISO 8601 YYYY-MM-DD format, or 9999-12-31 for open-ended contracts (EBA rule v8871_m).",
+    label: "end date of contractual arrangement",
+    ruleCode: "v8871_m",
+    triggerColumns: B0202_TRIGGER_POOL.filter((c) => c !== "c0080"),
+  },
+];
+
+const B0501_ALL_FACT_COLS = [
+  "c0020",
+  "c0030",
+  "c0040",
+  "c0050",
+  "c0060",
+  "c0070",
+  "c0080",
+  "c0090",
+  "c0100",
+  "c0110",
+  "c0120",
+];
+
+const B0501_V88XX_SPECS = [
+  {
+    column: "c0020",
+    guidance:
+      "Populate B_05.01.c0020 (type of code to identify the ICT provider, e.g. eba_qCO:qx2000 for LEI) (EBA rule v8850_m).",
+    label: "type of code to identify ICT provider",
+    ruleCode: "v8850_m",
+    triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0020"),
+  },
+  {
+    column: "c0050",
+    guidance:
+      "Populate B_05.01.c0050 (legal name of the ICT third-party service provider) (EBA rule v8851_m).",
+    label: "legal name of the ICT provider",
+    ruleCode: "v8851_m",
+    triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0050"),
+  },
+  {
+    column: "c0060",
+    guidance:
+      "Populate B_05.01.c0060 (name of the ICT third-party service provider in Latin alphabet) (EBA rule v8852_m).",
+    label: "name of the ICT provider in Latin alphabet",
+    ruleCode: "v8852_m",
+    triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0060"),
+  },
+  {
+    column: "c0070",
+    guidance:
+      "Populate B_05.01.c0070 (type of person: eba_CT:x212 legal person or eba_CT:x213 natural person) (EBA rule v8853_m).",
+    label: "type of person of the ICT provider",
+    ruleCode: "v8853_m",
+    triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0070"),
+  },
+  {
+    column: "c0080",
+    guidance:
+      "Populate B_05.01.c0080 (country of headquarters) with an exact eba_GA:<ISO2> code (EBA rule v8854_m).",
+    label: "country of headquarters",
+    ruleCode: "v8854_m",
+    triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0080"),
+  },
+  {
+    column: "c0110",
+    guidance:
+      "Populate B_05.01.c0110 (identification code of the ultimate parent undertaking; self-reference c0010 when the provider is its own ultimate parent) (EBA rule v8855_m).",
+    label: "ultimate parent undertaking identifier",
+    ruleCode: "v8855_m",
+    triggerColumns: B0501_ALL_FACT_COLS.filter((c) => c !== "c0110"),
+  },
+];
+
+const B0601_TRIGGER_POOL = [
+  "c0020",
+  "c0030",
+  "c0050",
+  "c0060",
+  "c0070",
+  "c0080",
+  "c0090",
+  "c0100",
+];
+
+const B0601_V88XX_SPECS = [
+  {
+    column: "c0020",
+    guidance:
+      "Populate B_06.01.c0020 (licensed activity) with an exact EBA eba_TA:* code (EBA rule v8877_m).",
+    label: "licensed activity",
+    ruleCode: "v8877_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0020"),
+  },
+  {
+    column: "c0030",
+    guidance:
+      "Populate B_06.01.c0030 (function name) on every populated B_06.01 row (EBA rule v8878_m).",
+    label: "function name",
+    ruleCode: "v8878_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0030"),
+  },
+  {
+    column: "c0050",
+    guidance:
+      "Populate B_06.01.c0050 (criticality or importance assessment: eba_BT:x28, eba_BT:x29, or eba_BT:x21) (EBA rule v8879_m).",
+    label: "criticality or importance assessment",
+    ruleCode: "v8879_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0050"),
+  },
+  {
+    column: "c0070",
+    guidance:
+      "Populate B_06.01.c0070 (date of last criticality assessment) in YYYY-MM-DD format, or 9999-12-31 if not yet performed (EBA rule v8880_m).",
+    label: "date of last criticality assessment",
+    ruleCode: "v8880_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0070"),
+  },
+  {
+    column: "c0080",
+    guidance:
+      "Populate B_06.01.c0080 (recovery time objective in whole hours) (EBA rule v8881_m).",
+    label: "recovery time objective (RTO)",
+    ruleCode: "v8881_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0080"),
+  },
+  {
+    column: "c0090",
+    guidance:
+      "Populate B_06.01.c0090 (recovery point objective in whole hours) (EBA rule v8882_m).",
+    label: "recovery point objective (RPO)",
+    ruleCode: "v8882_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0090"),
+  },
+  {
+    column: "c0100",
+    guidance:
+      "Populate B_06.01.c0100 (impact of discontinuing the function: eba_ZZ:x791, x792, x793, or x799) (EBA rule v8883_m).",
+    label: "impact of discontinuing the function",
+    ruleCode: "v8883_m",
+    triggerColumns: B0601_TRIGGER_POOL.filter((c) => c !== "c0100"),
+  },
+];
+
+const emitMandatoryColumnRuleSpecs = ({
+  acc,
+  filePath,
+  row,
+  shouldSkip,
+  specs,
+  template,
+}) => {
+  let count = 0;
+
+  for (const spec of specs) {
+    if (shouldSkip?.(spec)) {
+      continue;
+    }
+
+    if (readCell(row.values, [spec.column]).length > 0) {
+      continue;
+    }
+
+    const hasTrigger = spec.triggerColumns.some(
+      (col) => readCell(row.values, [col]).length > 0
+    );
+
+    if (!hasTrigger) {
+      continue;
+    }
+
+    count += 1;
+    pushDiag(acc, {
+      column: spec.column,
+      filePath,
+      guidance: spec.guidance,
+      message: `Rule ${spec.ruleCode}: Mandatory ${template} ${spec.column} (${spec.label}) is empty on row ${row.rowNumber}.`,
+      rowNumber: row.rowNumber,
+      ruleCode: spec.ruleCode,
+      severity: "warning",
+      template,
+    });
+  }
+
+  return count;
+};
+
+const validateEbaMasterV88xxAndSignRules = (pkg, acc) => {
+  let warningCount = 0;
+
+  const b0101 = pkg.tables["B_01.01"];
+
+  if (b0101) {
+    for (const row of b0101.rows) {
+      warningCount += emitMandatoryColumnRuleSpecs({
+        acc,
+        filePath: b0101.filePath,
+        row,
+        specs: B0101_V88XX_SPECS,
+        template: "B_01.01",
+      });
+
+      const rawC0010 = readRawCell(row, ["c0010"]);
+
+      if (
+        rawC0010.trim().length > 0 &&
+        !EBA_DPM_LEI_FORMAT_PATTERN.test(rawC0010)
+      ) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0010",
+          filePath: b0101.filePath,
+          guidance:
+            "Enter a strict 20-character uppercase alphanumeric LEI matching ^[A-Z0-9]{18}[0-9]{2}$ in B_01.01.c0010 (EBA rule v8890_m).",
+          message: `Rule v8890_m: B_01.01.c0010 LEI "${sanitizeActionDiagnosticToken(rawC0010)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8890_m",
+          severity: "warning",
+          template: "B_01.01",
+        });
+      }
+    }
+  }
+
+  const b0102 = pkg.tables["B_01.02"];
+
+  if (b0102) {
+    for (const row of b0102.rows) {
+      const hierarchyCode = readCell(row.values, ["c0050"]);
+      const skipDirectParent =
+        hierarchyCode === "eba_RP:x21" || hierarchyCode === "eba_RP:x53";
+
+      warningCount += emitMandatoryColumnRuleSpecs({
+        acc,
+        filePath: b0102.filePath,
+        row,
+        shouldSkip: (spec) => spec.ruleCode === "v8862_m" && skipDirectParent,
+        specs: B0102_V88XX_SPECS,
+        template: "B_01.02",
+      });
+
+      const rawC0010 = readRawCell(row, ["c0010"]);
+
+      if (
+        rawC0010.trim().length > 0 &&
+        !EBA_DPM_LEI_FORMAT_PATTERN.test(rawC0010)
+      ) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0010",
+          filePath: b0102.filePath,
+          guidance:
+            "Enter a strict 20-character uppercase alphanumeric LEI matching ^[A-Z0-9]{18}[0-9]{2}$ in B_01.02.c0010 (EBA rule v8891_m).",
+          message: `Rule v8891_m: B_01.02.c0010 LEI "${sanitizeActionDiagnosticToken(rawC0010)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8891_m",
+          severity: "warning",
+          template: "B_01.02",
+        });
+      }
+
+      const rawC0060 = readRawCell(row, ["c0060"]);
+
+      if (
+        rawC0060.trim().length > 0 &&
+        !EBA_DPM_LEI_FORMAT_PATTERN.test(rawC0060)
+      ) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0060",
+          filePath: b0102.filePath,
+          guidance:
+            "Enter a strict 20-character uppercase alphanumeric direct parent LEI matching ^[A-Z0-9]{18}[0-9]{2}$ in B_01.02.c0060 (EBA rule v8826_m).",
+          message: `Rule v8826_m: B_01.02.c0060 direct parent LEI "${sanitizeActionDiagnosticToken(rawC0060)}" does not match EBA format ^[A-Z0-9]{18}[0-9]{2}$ on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8826_m",
+          severity: "warning",
+          template: "B_01.02",
+        });
+      }
+
+      const rawC0110 = readCell(row.values, ["c0110"]);
+
+      if (rawC0110.length > 0 && !isStrictNonNegativeDecimal(rawC0110)) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0110",
+          filePath: b0102.filePath,
+          guidance:
+            "Report Total Assets (B_01.02.c0110) as a plain non-negative decimal number >= 0 with no currency symbols or text (EBA sign rule v22913_s).",
+          message: `Rule v22913_s: B_01.02.c0110 value "${sanitizeActionDiagnosticToken(rawC0110)}" violates {B_01.02, c0110} >= 0 on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v22913_s",
+          severity: "warning",
+          template: "B_01.02",
+        });
+      }
+    }
+  }
+
+  const b0103 = pkg.tables["B_01.03"];
+
+  if (b0103) {
+    for (const row of b0103.rows) {
+      const c0030 = readCell(row.values, ["c0030"]);
+      const c0040 = readCell(row.values, ["c0040"]);
+
+      if (c0030.length > 0 && c0040.length === 0) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0040",
+          filePath: b0103.filePath,
+          guidance:
+            "Populate B_01.03.c0040 (country of the branch, e.g. eba_GA:DE) whenever branch name c0030 is reported (EBA rule v8856_m).",
+          message: `Rule v8856_m: B_01.03.c0040 (country of the branch) is mandatory when c0030 is populated on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8856_m",
+          severity: "warning",
+          template: "B_01.03",
+        });
+      }
+
+      if (c0040.length > 0 && c0030.length === 0) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0030",
+          filePath: b0103.filePath,
+          guidance:
+            "Populate B_01.03.c0030 (name of the branch) whenever branch country c0040 is reported (EBA rule v8857_m).",
+          message: `Rule v8857_m: B_01.03.c0030 (name of the branch) is mandatory when c0040 is populated on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v8857_m",
+          severity: "warning",
+          template: "B_01.03",
+        });
+      }
+    }
+  }
+
+  const b0201 = pkg.tables["B_02.01"];
+
+  if (b0201) {
+    for (const row of b0201.rows) {
+      warningCount += emitMandatoryColumnRuleSpecs({
+        acc,
+        filePath: b0201.filePath,
+        row,
+        specs: B0201_V88XX_SPECS,
+        template: "B_02.01",
+      });
+
+      const rawC0050 = readCell(row.values, ["c0050"]);
+
+      if (rawC0050.length > 0 && !isStrictNonNegativeDecimal(rawC0050)) {
+        warningCount += 1;
+        pushDiag(acc, {
+          column: "c0050",
+          filePath: b0201.filePath,
+          guidance:
+            "Report annual expense (B_02.01.c0050) as a plain non-negative decimal number >= 0 with no currency symbols or text (EBA sign rule v23716_s).",
+          message: `Rule v23716_s: B_02.01.c0050 value "${sanitizeActionDiagnosticToken(rawC0050)}" violates {B_02.01, c0050} >= 0 on row ${row.rowNumber}.`,
+          rowNumber: row.rowNumber,
+          ruleCode: "v23716_s",
+          severity: "warning",
+          template: "B_02.01",
+        });
+      }
+    }
+  }
+
+  const b0202 = pkg.tables["B_02.02"];
+
+  if (b0202) {
+    for (const row of b0202.rows) {
+      const officialLayout = isOfficialB0202Layout(b0202, row.values);
+      warningCount += emitMandatoryColumnRuleSpecs({
+        acc,
+        filePath: b0202.filePath,
+        row,
+        shouldSkip: (spec) => spec.ruleCode === "v8869_m" && !officialLayout,
+        specs: B0202_V88XX_SPECS,
+        template: "B_02.02",
+      });
+    }
+  }
+
+  const b0501 = pkg.tables["B_05.01"];
+
+  if (b0501) {
+    for (const row of b0501.rows) {
+      warningCount += emitMandatoryColumnRuleSpecs({
+        acc,
+        filePath: b0501.filePath,
+        row,
+        specs: B0501_V88XX_SPECS,
+        template: "B_05.01",
+      });
+    }
+  }
+
+  const b0601 = pkg.tables["B_06.01"];
+
+  if (b0601) {
+    for (const row of b0601.rows) {
+      warningCount += emitMandatoryColumnRuleSpecs({
+        acc,
+        filePath: b0601.filePath,
+        row,
+        specs: B0601_V88XX_SPECS,
+        template: "B_06.01",
+      });
+    }
+  }
+
+  if (warningCount === 0) {
+    acc.passedChecks += 1;
+  }
+};
+
+const validateEmptyRoiPackage = (pkg, acc) => {
+  let integratableRowCount = 0;
+
+  for (const code of DORA_TEMPLATE_CODES) {
+    const table = pkg.tables[code];
+
+    if (!table) {
+      continue;
+    }
+
+    for (const row of table.rows) {
+      if (
+        Object.values(row.values).some((val) => String(val).trim().length > 0)
+      ) {
+        integratableRowCount += 1;
+      }
+    }
+  }
+
+  if (integratableRowCount === 0) {
+    pushDiag(acc, {
+      column: "reports/b_*.csv",
+      filePath: "reports/",
+      guidance:
+        "Populate at least the mandatory entity and register rows across your b_01.01.csv–b_99.01.csv tables before submission; an empty RoI with 0 integratable data rows is rejected by EBA / CSSF (Error 724).",
+      message:
+        "Empty Register of Information: 0 integratable data rows found across all b_*.csv tables (EBA Error 724: No data was integratable - integrated).",
+      rowNumber: null,
+      ruleCode: "Error 724",
+      severity: "blocking",
+      template: "Package Root",
+    });
+
+    return;
+  }
+
+  acc.passedChecks += 1;
+};
+
+const validateLeadingTrailingSpacesEba311 = (pkg, acc) => {
+  let spaceIssueCount = 0;
+
+  for (const code of DORA_TEMPLATE_CODES) {
+    const table = pkg.tables[code];
+
+    if (!table || table.rows.length === 0) {
+      continue;
+    }
+
+    for (const row of table.rows) {
+      const sourceValues = row.rawValues ?? row.values;
+
+      for (const [col, rawVal] of Object.entries(sourceValues)) {
+        const str = String(rawVal ?? "");
+
+        if (str.length === 0 || str === str.trim()) {
+          continue;
+        }
+
+        spaceIssueCount += 1;
+        pushDiag(acc, {
+          column: col,
+          filePath: table.filePath,
+          guidance: `Remove leading or trailing space characters from ${code}.${col} on row ${row.rowNumber} (CSSF / EBA.3.11).`,
+          message: `Leading or trailing space character detected in ${code}.${col} (row ${row.rowNumber}): "${sanitizeActionDiagnosticToken(str, 48)}" (EBA.3.11: Fact SHOULD not start or end with space characters).`,
+          rowNumber: row.rowNumber,
+          ruleCode: "EBA.3.11",
+          severity: "warning",
+          template: code,
+        });
+      }
+    }
+  }
+
+  if (spaceIssueCount === 0) {
+    acc.passedChecks += 1;
+  }
+};
+
 const validateDoraPackage = (
   pkg,
   { gleifRecordsByLei, validatedAt = new Date().toISOString() } = {}
@@ -10729,6 +11585,8 @@ const validateDoraPackage = (
   validatePackageStructure(pkg, acc);
   validateAttachments(pkg, acc);
   validateEncodingAndDelimiters(pkg, acc);
+  validateEmptyRoiPackage(pkg, acc);
+  validateLeadingTrailingSpacesEba311(pkg, acc);
   validateFilenamesAndTablePresence(pkg, acc);
   validateTableHeaders(pkg, acc);
   validateLinkTableQamiFacts(pkg, acc);
@@ -10743,6 +11601,7 @@ const validateDoraPackage = (
   validateBaf705LeiDrift(pkg, acc);
   validateDqPlaceholders(pkg, acc);
   validateConditionalAndSupplyChainRules(pkg, acc);
+  validateEbaMasterV88xxAndSignRules(pkg, acc);
   validateB0502SupplyChainGraph(pkg, acc);
   const extractedLeis = validateAndExtractLeis(pkg, paramLei, acc);
   validateCrossTableLeiConsistency(extractedLeis, acc);
@@ -10812,7 +11671,7 @@ const sanitizeSarifUri = (
   rawUri,
   fallback = "reports/FilingIndicators.csv"
 ) => {
-  const posix = String(rawUri || fallback)
+  const posix = stripDiagnosticControlChars(rawUri || fallback)
     .replaceAll("\\", "/")
     .replace(/^\/+/u, "");
 
@@ -10839,14 +11698,18 @@ const buildSarifReport = ({ report, targetRelativePath }) => {
   );
 
   for (const diag of report.diagnostics) {
-    const ruleId = `EBA-DORA/${diag.ruleCode.replaceAll(/\s+/gu, "-")}`;
+    const safeRuleCode = stripDiagnosticControlChars(diag.ruleCode);
+    const safeMessage = stripDiagnosticControlChars(diag.message);
+    const safeGuidance = stripDiagnosticControlChars(diag.guidance);
+    const safeColumn = stripDiagnosticControlChars(diag.column ?? "");
+    const ruleId = `EBA-DORA/${safeRuleCode.replaceAll(/\s+/gu, "-")}`;
     const level = sarifLevelForSeverity(diag.severity);
 
     if (!rulesById.has(ruleId)) {
       rulesById.set(ruleId, {
         defaultConfiguration: { level },
         fullDescription: {
-          text: `EBA DORA Register of Information (ITS (EU) 2024/2956) deterministic check for ${diag.ruleCode}. ${diag.guidance}`,
+          text: `EBA DORA Register of Information (ITS (EU) 2024/2956) deterministic check for ${safeRuleCode}. ${safeGuidance}`,
         },
         helpUri: DORAFOLIO_VALIDATOR_URL,
         id: ruleId,
@@ -10855,7 +11718,7 @@ const buildSarifReport = ({ report, targetRelativePath }) => {
           tags: ["compliance", "dora", "eba", "xbrl-csv"],
         },
         shortDescription: {
-          text: `EBA DORA RoI ${diag.ruleCode}`,
+          text: `EBA DORA RoI ${safeRuleCode}`,
         },
       });
     }
@@ -10889,10 +11752,10 @@ const buildSarifReport = ({ report, targetRelativePath }) => {
         },
       ],
       message: {
-        text: `[${diag.ruleCode}] ${diag.message} Remediation: ${diag.guidance}`,
+        text: `[${safeRuleCode}] ${safeMessage} Remediation: ${safeGuidance}`,
       },
       partialFingerprints: {
-        primaryLocationLineHash: `${artifactUri}:${startLine}:${ruleId}:${diag.column ?? ""}`,
+        primaryLocationLineHash: `${artifactUri}:${startLine}:${ruleId}:${safeColumn}`,
       },
       ruleId,
     });
@@ -11016,6 +11879,9 @@ const buildStepSummaryMarkdown = ({
   const warningDiagnostics = report.diagnostics.filter(
     (item) => item.severity === "warning"
   );
+  const infoDiagnostics = report.diagnostics.filter(
+    (item) => item.severity === "info"
+  );
 
   if (blockingDiagnostics.length > 0) {
     const displayed = blockingDiagnostics.slice(0, 60);
@@ -11058,6 +11924,24 @@ const buildStepSummaryMarkdown = ({
       const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
       lines.push(
         `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.message)} | ${escapeMarkdownCell(diag.guidance)} |`
+      );
+    }
+
+    lines.push("");
+  }
+
+  if (infoDiagnostics.length > 0) {
+    const displayed = infoDiagnostics.slice(0, 20);
+    lines.push(`## Informational Advisories (${infoDiagnostics.length})`);
+    lines.push("");
+    lines.push("| Rule | File / Template | Line | Notice |");
+    lines.push("| --- | --- | --- | --- |");
+
+    for (const diag of displayed) {
+      const target = diag.filePath || diag.template;
+      const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
+      lines.push(
+        `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.message)} |`
       );
     }
 

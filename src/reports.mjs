@@ -4,13 +4,17 @@ import {
   DORAFOLIO_PRICING_URL,
   DORAFOLIO_VALIDATOR_URL,
 } from "./constants.mjs";
-import { escapeMarkdownCell, escapeMarkdownInline } from "./utils.mjs";
+import {
+  escapeMarkdownCell,
+  escapeMarkdownInline,
+  stripDiagnosticControlChars,
+} from "./utils.mjs";
 
 const sanitizeSarifUri = (
   rawUri,
   fallback = "reports/FilingIndicators.csv"
 ) => {
-  const posix = String(rawUri || fallback)
+  const posix = stripDiagnosticControlChars(rawUri || fallback)
     .replaceAll("\\", "/")
     .replace(/^\/+/u, "");
 
@@ -37,14 +41,18 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
   );
 
   for (const diag of report.diagnostics) {
-    const ruleId = `EBA-DORA/${diag.ruleCode.replaceAll(/\s+/gu, "-")}`;
+    const safeRuleCode = stripDiagnosticControlChars(diag.ruleCode);
+    const safeMessage = stripDiagnosticControlChars(diag.message);
+    const safeGuidance = stripDiagnosticControlChars(diag.guidance);
+    const safeColumn = stripDiagnosticControlChars(diag.column ?? "");
+    const ruleId = `EBA-DORA/${safeRuleCode.replaceAll(/\s+/gu, "-")}`;
     const level = sarifLevelForSeverity(diag.severity);
 
     if (!rulesById.has(ruleId)) {
       rulesById.set(ruleId, {
         defaultConfiguration: { level },
         fullDescription: {
-          text: `EBA DORA Register of Information (ITS (EU) 2024/2956) deterministic check for ${diag.ruleCode}. ${diag.guidance}`,
+          text: `EBA DORA Register of Information (ITS (EU) 2024/2956) deterministic check for ${safeRuleCode}. ${safeGuidance}`,
         },
         helpUri: DORAFOLIO_VALIDATOR_URL,
         id: ruleId,
@@ -53,7 +61,7 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
           tags: ["compliance", "dora", "eba", "xbrl-csv"],
         },
         shortDescription: {
-          text: `EBA DORA RoI ${diag.ruleCode}`,
+          text: `EBA DORA RoI ${safeRuleCode}`,
         },
       });
     }
@@ -87,10 +95,10 @@ export const buildSarifReport = ({ report, targetRelativePath }) => {
         },
       ],
       message: {
-        text: `[${diag.ruleCode}] ${diag.message} Remediation: ${diag.guidance}`,
+        text: `[${safeRuleCode}] ${safeMessage} Remediation: ${safeGuidance}`,
       },
       partialFingerprints: {
-        primaryLocationLineHash: `${artifactUri}:${startLine}:${ruleId}:${diag.column ?? ""}`,
+        primaryLocationLineHash: `${artifactUri}:${startLine}:${ruleId}:${safeColumn}`,
       },
       ruleId,
     });
@@ -214,6 +222,9 @@ export const buildStepSummaryMarkdown = ({
   const warningDiagnostics = report.diagnostics.filter(
     (item) => item.severity === "warning"
   );
+  const infoDiagnostics = report.diagnostics.filter(
+    (item) => item.severity === "info"
+  );
 
   if (blockingDiagnostics.length > 0) {
     const displayed = blockingDiagnostics.slice(0, 60);
@@ -256,6 +267,24 @@ export const buildStepSummaryMarkdown = ({
       const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
       lines.push(
         `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.message)} | ${escapeMarkdownCell(diag.guidance)} |`
+      );
+    }
+
+    lines.push("");
+  }
+
+  if (infoDiagnostics.length > 0) {
+    const displayed = infoDiagnostics.slice(0, 20);
+    lines.push(`## Informational Advisories (${infoDiagnostics.length})`);
+    lines.push("");
+    lines.push("| Rule | File / Template | Line | Notice |");
+    lines.push("| --- | --- | --- | --- |");
+
+    for (const diag of displayed) {
+      const target = diag.filePath || diag.template;
+      const lineLabel = diag.rowNumber ? String(diag.rowNumber) : "-";
+      lines.push(
+        `| \`${escapeMarkdownCell(diag.ruleCode)}\` | \`${escapeMarkdownCell(target)}\` | ${lineLabel} | ${escapeMarkdownCell(diag.message)} |`
       );
     }
 

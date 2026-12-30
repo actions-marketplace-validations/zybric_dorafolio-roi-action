@@ -31,10 +31,15 @@ export const parseBooleanInput = (raw, defaultValue) => {
   );
 };
 
+export const stripDiagnosticControlChars = (value) =>
+  String(value ?? "")
+    .replaceAll(/[\r\n\t]+/gu, " ")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, "");
+
 export const escapeMarkdownCell = (value) =>
   String(value ?? "")
     .replaceAll(/\r?\n/gu, " ")
-    .replaceAll(/[\u0000-\u001F\u007F]/gu, "")
+    .replaceAll(/[\p{Cc}\p{Cf}]/gu, "")
     .replaceAll("\\", "\\\\")
     .replaceAll("|", "\\|")
     .replaceAll("`", "\\`")
