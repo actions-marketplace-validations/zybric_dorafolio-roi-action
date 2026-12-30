@@ -15,6 +15,8 @@ const ORDERED_MODULES = [
   "zip.mjs",
   "loader.mjs",
   "lei.mjs",
+  "zip-naming.mjs",
+  "closed-domain-enum.mjs",
   "validator.mjs",
   "reports.mjs",
   "github.mjs",

@@ -10,6 +10,18 @@ export const isPathInsideRoot = (realRoot, candidatePath) => {
   );
 };
 
+const hasControlCharacters = (value) => {
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+
+  return false;
+};
+
 export const resolveSafeWorkspacePath = (
   workspaceRoot,
   rawTargetPath,
@@ -17,6 +29,12 @@ export const resolveSafeWorkspacePath = (
 ) => {
   if (typeof rawTargetPath !== "string" || rawTargetPath.includes("\0")) {
     throw new Error(`Invalid ${label}: path contains forbidden null bytes.`);
+  }
+
+  if (hasControlCharacters(rawTargetPath)) {
+    throw new Error(
+      `Invalid ${label}: path contains forbidden control characters.`
+    );
   }
 
   const trimmed = rawTargetPath.trim();

@@ -30,13 +30,29 @@ const formatAnnotationProps = ({ file, line, title } = {}) => {
   return parts.length > 0 ? ` ${parts.join(",")}` : "";
 };
 
+const sanitizeLogLine = (value) => {
+  let sanitized = "";
+
+  for (const ch of String(value ?? "")) {
+    const code = ch.codePointAt(0) ?? 0;
+
+    if (code === 0x0a || code === 0x0d || code === 0x09) {
+      sanitized += " ";
+    } else if (code >= 0x20 && code !== 0x7f) {
+      sanitized += ch;
+    }
+  }
+
+  return sanitized;
+};
+
 export const createGitHubIO = ({
   env = process.env,
   stderr = process.stderr,
   stdout = process.stdout,
 } = {}) => {
   const info = (message) => {
-    stdout.write(`${String(message ?? "")}\n`);
+    stdout.write(`${sanitizeLogLine(message)}\n`);
   };
 
   const notice = (message, props) => {
